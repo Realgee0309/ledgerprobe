@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { CONSTRAINTS, type Finding, type SearchResult } from "../src/engine/types";
 
-type View = "search" | "compare" | "spec" | "cli";
+type View = "search" | "compare" | "spec" | "history" | "cli";
 
 interface SystemRow {
   id: string;
@@ -22,7 +22,32 @@ interface TimelineStep {
   dueMinor: number;
   at: number;
   violations: Array<{ invariant: string; detail: string }>;
-  invoices: Array<{ id: string; kind: string; totalMinor: number; amountPaidMinor: number; amountRefundedMinor: number; status: string }>;
+}
+
+interface RunSummary {
+  id: string;
+  createdAt: string;
+  systemName: string;
+  seed: number;
+  budget: number;
+  findingCount: number;
+}
+
+interface DiffRow {
+  invariant: string;
+  impactA: number | null;
+  impactB: number | null;
+  currency: string;
+  change: string;
+}
+
+interface DiffStep {
+  index: number;
+  label: string;
+  targetDueMinor: number;
+  referenceDueMinor: number;
+  dueDeltaMinor: number;
+  targetFailed: string | null;
 }
 
 const DEFAULT_SPEC = `{
@@ -44,14 +69,20 @@ const DEFAULT_SPEC = `{
     { "from": 1, "to": 100, "unitPriceMinor": 10 },
     { "from": 101, "to": null, "unitPriceMinor": 7 }
   ],
-  "intended": {
-    "couponStacking": "sequential",
-    "capDiscountAtSubtotal": true
-  },
-  "rules": {
-    "couponStacking": "independent",
-    "capDiscountAtSubtotal": false
-  }
+  "intended": { "couponStacking": "sequential", "capDiscountAtSubtotal": true },
+  "rules": { "couponStacking": "independent", "capDiscountAtSubtotal": false }
+}`;
+
+const DEFAULT_INVARIANTS = `{
+  "invariants": [
+    {
+      "id": "credit_stays_non_negative",
+      "title": "Customer credit does not go negative",
+      "direction": "customer_overcharged",
+      "require": { "path": "customer.creditMinor", "gte": 0 },
+      "impactPath": "customer.creditMinor"
+    }
+  ]
 }`;
 
 function money(amount: number, currency = "USD"): string {
@@ -84,6 +115,7 @@ export function Workspace() {
   const [systemId, setSystemId] = useState("northstar");
   const [seed, setSeed] = useState(11);
   const [budget, setBudget] = useState(160);
+  const [strategy, setStrategy] = useState<"guided" | "random">("guided");
   const [constraints, setConstraints] = useState<string[]>([]);
   const [status, setStatus] = useState("No search has been run.");
   const [statusKind, setStatusKind] = useState<"idle" | "error" | "ok">("idle");
@@ -91,13 +123,20 @@ export function Workspace() {
   const [result, setResult] = useState<SearchResult | null>(null);
   const [selected, setSelected] = useState(0);
   const [timeline, setTimeline] = useState<TimelineStep[] | null>(null);
+  const [differential, setDifferential] = useState<DiffStep[] | null>(null);
   const [exposure, setExposure] = useState<string | null>(null);
   const [specText, setSpecText] = useState(DEFAULT_SPEC);
+  const [invariantText, setInvariantText] = useState(DEFAULT_INVARIANTS);
   const [useSpec, setUseSpec] = useState(false);
+  const [useInvariants, setUseInvariants] = useState(false);
   const [runSpec, setRunSpec] = useState<unknown>(null);
   const [compareA, setCompareA] = useState("clearwater");
   const [compareB, setCompareB] = useState("northstar");
   const [compareText, setCompareText] = useState<string | null>(null);
+  const [runs, setRuns] = useState<RunSummary[]>([]);
+  const [diffA, setDiffA] = useState("");
+  const [diffB, setDiffB] = useState("");
+  const [diffRows, setDiffRows] = useState<DiffRow[] | null>(null);
   const [help, setHelp] = useState(false);
 
   useEffect(() => {
@@ -111,6 +150,7 @@ export function Workspace() {
         setStatus(error.message);
         setStatusKind("error");
       });
+    void refreshHistory();
   }, []);
 
   const finding: Finding | null = result?.findings[selected] ?? null;
@@ -132,17 +172,19 @@ export function Workspace() {
   useEffect(() => {
     if (!finding) {
       setTimeline(null);
+      setDifferential(null);
       return;
     }
     let cancelled = false;
+    const payload = {
+      systemId: runSpec ? undefined : finding.systemId,
+      spec: runSpec ?? undefined,
+      sequence: finding.shrunk,
+    };
     fetch("/api/replay", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        systemId: runSpec ? undefined : finding.systemId,
-        spec: runSpec ?? undefined,
-        sequence: finding.shrunk,
-      }),
+      body: JSON.stringify(payload),
     })
       .then(async (res) => {
         const data = await res.json();
@@ -155,12 +197,32 @@ export function Workspace() {
           setStatusKind("error");
         }
       });
+    fetch("/api/differential", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error ?? "Differential replay failed.");
+        if (!cancelled) setDifferential(data.report.steps);
+      })
+      .catch(() => {
+        if (!cancelled) setDifferential(null);
+      });
     return () => {
       cancelled = true;
     };
   }, [finding, runSpec]);
 
   const selectedSystem = useMemo(() => systems.find((s) => s.id === systemId), [systems, systemId]);
+
+  async function refreshHistory() {
+    const res = await fetch("/api/runs");
+    if (!res.ok) return;
+    const data = await res.json();
+    setRuns(data.runs ?? []);
+  }
 
   async function runSearch() {
     setBusy(true);
@@ -169,6 +231,7 @@ export function Workspace() {
     setStatusKind("idle");
     try {
       const spec = useSpec ? JSON.parse(specText) : undefined;
+      const invariants = useInvariants ? JSON.parse(invariantText) : undefined;
       setRunSpec(spec ?? null);
       setResult(null);
       setTimeline(null);
@@ -178,21 +241,25 @@ export function Workspace() {
         body: JSON.stringify({
           systemId: useSpec ? undefined : systemId,
           spec,
+          invariants,
           seed,
           budget,
           maxEvents: 20,
           constraints,
+          strategy,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "Search failed.");
       setResult(data.result);
       setSelected(0);
+      void refreshHistory();
       if (data.result.clean) {
         setStatus(`No invariant failed in ${data.result.sequencesRun} sequences. That is not a proof of correctness.`);
         setStatusKind("ok");
       } else {
-        setStatus(`${data.result.findings.length} findings from ${data.result.sequencesRun} sequences in ${data.result.durationMs} ms.`);
+        const groups = data.result.groups?.length ?? data.result.findings.length;
+        setStatus(`${data.result.findings.length} findings in ${groups} root-cause groups, ${data.result.sequencesRun} sequences, ${data.result.durationMs} ms.`);
         setStatusKind("ok");
       }
     } catch (error) {
@@ -232,12 +299,7 @@ export function Workspace() {
       const res = await fetch("/api/exposure", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          finding,
-          spec: runSpec ?? undefined,
-          trials: 60,
-          customerCount: 10000,
-        }),
+        body: JSON.stringify({ finding, spec: runSpec ?? undefined, trials: 60, customerCount: 10000 }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "Exposure failed.");
@@ -276,7 +338,7 @@ export function Workspace() {
         onlyA: data.report.onlyA,
         onlyB: data.report.onlyB,
         rows: data.report.deltas,
-      }, null, 2));
+      }));
       setStatus(`${data.report.differing} of ${data.report.journeys} journeys collected a different cash amount.`);
       setStatusKind("ok");
     } catch (error) {
@@ -285,6 +347,34 @@ export function Workspace() {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function openRun(id: string) {
+    const res = await fetch(`/api/runs/${id}`);
+    const data = await res.json();
+    if (!res.ok) {
+      setStatus(data.error ?? "Could not open that run.");
+      setStatusKind("error");
+      return;
+    }
+    setResult(data.result);
+    setSelected(0);
+    setRunSpec(null);
+    setUseSpec(false);
+    setView("search");
+    setStatus(`Opened saved run for ${data.result.systemName}.`);
+    setStatusKind("ok");
+  }
+
+  async function runDiff() {
+    const res = await fetch(`/api/diff?a=${encodeURIComponent(diffA)}&b=${encodeURIComponent(diffB)}`);
+    const data = await res.json();
+    if (!res.ok) {
+      setStatus(data.error ?? "Could not diff those runs.");
+      setStatusKind("error");
+      return;
+    }
+    setDiffRows(data.diff);
   }
 
   function downloadFinding() {
@@ -298,17 +388,19 @@ export function Workspace() {
     URL.revokeObjectURL(url);
   }
 
+  const zone = finding?.shrunk.find((event) => event.timezone)?.timezone ?? "UTC";
+
   return (
     <div className="app">
       <header className="top">
         <div className="brand">
           <h1>LedgerProbe</h1>
-          <p>Invariant search for billing, pricing, and ledger code</p>
+          <p>Reconciliation search for billing ledgers</p>
         </div>
         <nav className="nav" aria-label="Views">
-          {(["search", "compare", "spec", "cli"] as View[]).map((item) => (
+          {(["search", "compare", "spec", "history", "cli"] as View[]).map((item) => (
             <button key={item} aria-current={view === item ? "page" : undefined} onClick={() => setView(item)}>
-              {item === "search" ? "Search" : item === "compare" ? "Compare" : item === "spec" ? "Specification" : "CLI"}
+              {item === "search" ? "Search" : item === "compare" ? "Compare" : item === "spec" ? "Specification" : item === "history" ? "History" : "CLI"}
             </button>
           ))}
         </nav>
@@ -344,13 +436,10 @@ export function Workspace() {
         </aside>
 
         <main className="main">
-          {view === "search" && (
+          {(view === "search" || statusKind === "error") && (
             <p className={`status ${statusKind === "error" ? "error" : statusKind === "ok" ? "ok" : ""}`} role="status">
               {busy ? "Working. " : ""}{status}
             </p>
-          )}
-          {view !== "search" && statusKind === "error" && (
-            <p className="status error" role="status">{status}</p>
           )}
 
           {view === "search" && (
@@ -362,10 +451,14 @@ export function Workspace() {
                 <label className="field">Sequences
                   <input type="number" value={budget} min={1} max={360} onChange={(e) => setBudget(Number(e.target.value))} />
                 </label>
-                <button className="primary" onClick={() => void runSearch()} disabled={busy}>
-                  Run search
-                </button>
-                <span className="status">{useSpec ? "Using the uploaded specification" : selectedSystem ? selectedSystem.name : systemId}</span>
+                <label className="field">Strategy
+                  <select value={strategy} onChange={(e) => setStrategy(e.target.value === "random" ? "random" : "guided")}>
+                    <option value="guided">Guided</option>
+                    <option value="random">Random</option>
+                  </select>
+                </label>
+                <button className="primary" onClick={() => void runSearch()} disabled={busy}>Run search</button>
+                <span className="status">{useSpec ? "Using the uploaded specification" : selectedSystem ? selectedSystem.name : systemId}{useInvariants ? " · custom invariants" : ""}</span>
               </div>
 
               <div className="constraints" aria-label="Search constraints">
@@ -384,45 +477,41 @@ export function Workspace() {
               </div>
 
               {!result && !busy && (
-                <div className="empty">
-                  Choose a sample ledger or a specification, then run a search. The engine generates customer sequences, checks invariants after every event, and shrinks each failure.
-                </div>
+                <div className="empty">Choose a sample ledger or a specification, then run a search. Guided search constructs the billing edges first, then mutates sequences that reach new ledger states.</div>
               )}
-
               {busy && !result && <div className="loading">The engine is applying generated sequences to the selected ledger.</div>}
-
               {result && result.findings.length === 0 && (
                 <div className="empty">No finding in this run. Increase the sequence count or pin a constraint such as month_end or duplicate_webhook.</div>
               )}
 
+              {result && result.groups && result.groups.length > 0 && (
+                <p className="explain">{result.groups.map((group) => `${group.invariant}: ${group.rootCause}`).join(" · ")}</p>
+              )}
+
               {result && result.findings.length > 0 && (
                 <div className="table-wrap">
-                <table className="findings">
-                  <thead>
-                    <tr>
-                      <th>Invariant</th>
-                      <th>Direction</th>
-                      <th className="num">Impact</th>
-                      <th className="num">Shrunk</th>
-                      <th>Replay</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {result.findings.map((item, index) => (
-                      <tr
-                        key={item.id}
-                        className={`clickable ${index === selected ? "selected" : ""}`}
-                        onClick={() => setSelected(index)}
-                      >
-                        <td>{item.invariant}</td>
-                        <td>{item.direction.replaceAll("_", " ")}</td>
-                        <td className="num">{money(item.impactMinor, item.currency)}</td>
-                        <td className="num">{item.shrunk.length} / {item.originalLength}</td>
-                        <td>{item.replayMatched ? "matched" : "diverged"}</td>
+                  <table className="findings">
+                    <thead>
+                      <tr>
+                        <th>Invariant</th>
+                        <th>Direction</th>
+                        <th className="num">Impact</th>
+                        <th className="num">Shrunk</th>
+                        <th>Replay</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {result.findings.map((item, index) => (
+                        <tr key={item.id} className={`clickable ${index === selected ? "selected" : ""}`} onClick={() => setSelected(index)}>
+                          <td>{item.invariant}</td>
+                          <td>{item.direction.replaceAll("_", " ")}</td>
+                          <td className="num">{money(item.impactMinor, item.currency)}</td>
+                          <td className="num">{item.shrunk.length} / {item.originalLength}</td>
+                          <td>{item.replayMatched ? "matched" : "diverged"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               )}
 
@@ -430,6 +519,7 @@ export function Workspace() {
                 <section className="detail">
                   <h3>{finding.title}</h3>
                   <p className="explain">{finding.explanation}</p>
+                  {finding.rootCause && <p className="explain">Root cause: {finding.rootCause}</p>}
                   <div className="actions">
                     <button onClick={() => void exportTest(finding)}>Export regression test</button>
                     <button onClick={downloadFinding}>Download finding</button>
@@ -439,39 +529,90 @@ export function Workspace() {
                   <h2>Shrunk sequence</h2>
                   {!timeline && <div className="loading">Replaying the shrunk sequence…</div>}
                   {timeline && (
-                    <div className="table-wrap">
-                    <table className="timeline">
-                      <thead>
-                        <tr>
-                          <th className="num">#</th>
-                          <th>Check</th>
-                          <th>Event</th>
-                          <th>Clock</th>
-                          <th className="num">Invoiced</th>
-                          <th className="num">Due</th>
-                          <th className="num">Cash</th>
-                          <th className="num">Credit</th>
-                          <th className="num">Invoices</th>
-                        </tr>
-                      </thead>
-                      <tbody>
+                    <>
+                      <div className="table-wrap timeline-table">
+                        <table className="timeline">
+                          <thead>
+                            <tr>
+                              <th className="num">#</th>
+                              <th>Check</th>
+                              <th>Event</th>
+                              <th>Clock</th>
+                              <th className="num">Invoiced</th>
+                              <th className="num">Due</th>
+                              <th className="num">Cash</th>
+                              <th className="num">Credit</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {timeline.map((step) => (
+                              <tr key={step.index}>
+                                <td className="num">{step.index + 1}</td>
+                                <td className={step.violations[0] ? "fail" : ""}>{step.violations[0] ? `failed: ${step.violations[0].invariant}` : "holds"}</td>
+                                <td>{step.label}</td>
+                                <td className="clock">{clock(step.at, zone)}</td>
+                                <td className="num">{money(step.invoicedMinor, finding.currency)}</td>
+                                <td className="num">{money(step.dueMinor, finding.currency)}</td>
+                                <td className="num">{money(step.cashCollectedMinor, finding.currency)}</td>
+                                <td className="num">{money(step.creditMinor, finding.currency)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <div className="steps">
                         {timeline.map((step) => (
-                          <tr key={step.index}>
-                            <td className="num">{step.index + 1}</td>
-                            <td className={step.violations[0] ? "fail" : ""}>
-                              {step.violations[0] ? `failed: ${step.violations[0].invariant}` : "holds"}
-                            </td>
-                            <td>{step.label}</td>
-                            <td className="clock">{clock(step.at, finding.shrunk.find((event) => event.timezone)?.timezone ?? "UTC")}</td>
-                            <td className="num">{money(step.invoicedMinor, finding.currency)}</td>
-                            <td className="num">{money(step.dueMinor, finding.currency)}</td>
-                            <td className="num">{money(step.cashCollectedMinor, finding.currency)}</td>
-                            <td className="num">{money(step.creditMinor, finding.currency)}</td>
-                            <td className="num">{step.invoiceCount}</td>
-                          </tr>
+                          <article className="step" key={step.index}>
+                            <strong className="label">{step.index + 1}. {step.label}</strong>
+                            <span className={step.violations[0] ? "fail" : ""}>{step.violations[0] ? `failed: ${step.violations[0].invariant}` : "holds"}</span>
+                            <span className="clock">{clock(step.at, zone)}</span>
+                            <span className="num">invoiced {money(step.invoicedMinor, finding.currency)}</span>
+                            <span className="num">due {money(step.dueMinor, finding.currency)}</span>
+                            <span className="num">cash {money(step.cashCollectedMinor, finding.currency)}</span>
+                          </article>
                         ))}
-                      </tbody>
-                    </table>
+                      </div>
+                    </>
+                  )}
+                  <h2>Against the intended rules</h2>
+                  {!differential && <div className="loading">Replaying the same sequence on the intended rules…</div>}
+                  {differential && (
+                    <div className="table-wrap diff-table-wrap">
+                      <table className="diff-table">
+                        <thead>
+                          <tr>
+                            <th>Event</th>
+                            <th className="num">Due here</th>
+                            <th className="num">Due intended</th>
+                            <th className="num">Due delta</th>
+                            <th>Check</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {differential.map((step) => (
+                            <tr key={step.index}>
+                              <td>{step.label}</td>
+                              <td className="num">{money(step.targetDueMinor, finding.currency)}</td>
+                              <td className="num">{money(step.referenceDueMinor, finding.currency)}</td>
+                              <td className={`num ${step.dueDeltaMinor ? "delta-pos" : ""}`}>{money(step.dueDeltaMinor, finding.currency)}</td>
+                              <td className={step.targetFailed ? "fail" : ""}>{step.targetFailed ? `failed: ${step.targetFailed}` : "holds"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {differential && (
+                    <div className="steps diff-steps">
+                      {differential.map((step) => (
+                        <article className="step" key={step.index}>
+                          <strong className="label">{step.index + 1}. {step.label}</strong>
+                          <span className={step.targetFailed ? "fail" : ""}>{step.targetFailed ? `failed: ${step.targetFailed}` : "holds"}</span>
+                          <span className="num">due {money(step.targetDueMinor, finding.currency)}</span>
+                          <span className="num">intended {money(step.referenceDueMinor, finding.currency)}</span>
+                          <span className="num">delta {money(step.dueDeltaMinor, finding.currency)}</span>
+                        </article>
+                      ))}
                     </div>
                   )}
                 </section>
@@ -502,66 +643,137 @@ export function Workspace() {
 
           {view === "spec" && (
             <>
-              <p className="explain">
-                Paste a billing specification. The hosted app interprets this document only. It does not execute uploaded code, load adapters, or call external billing APIs.
-              </p>
+              <p className="explain">Paste a billing specification and, if you want, custom invariants. Both are data. The hosted app does not execute uploaded code, load adapters, or call external billing APIs.</p>
+              <h2>Specification</h2>
               <textarea className="spec" value={specText} onChange={(e) => setSpecText(e.target.value)} spellCheck={false} />
+              <h2>Custom invariants</h2>
+              <textarea className="spec" value={invariantText} onChange={(e) => setInvariantText(e.target.value)} spellCheck={false} />
               <div className="actions">
-                <button
-                  className="primary"
-                  onClick={() => {
-                    try {
-                      JSON.parse(specText);
-                      setUseSpec(true);
-                      setView("search");
-                      setStatus("Specification loaded. Run a search to execute it.");
-                      setStatusKind("ok");
-                    } catch {
-                      setStatus("Specification is not valid JSON.");
-                      setStatusKind("error");
-                    }
-                  }}
-                >
-                  Use this specification
-                </button>
+                <button className="primary" onClick={() => {
+                  try {
+                    JSON.parse(specText);
+                    setUseSpec(true);
+                    setView("search");
+                    setStatus("Specification loaded. Run a search to execute it.");
+                    setStatusKind("ok");
+                  } catch {
+                    setStatus("Specification is not valid JSON.");
+                    setStatusKind("error");
+                  }
+                }}>Use this specification</button>
+                <button onClick={() => {
+                  try {
+                    JSON.parse(invariantText);
+                    setUseInvariants(true);
+                    setView("search");
+                    setStatus("Custom invariants loaded. They are checked after every event.");
+                    setStatusKind("ok");
+                  } catch {
+                    setStatus("Custom invariants are not valid JSON.");
+                    setStatusKind("error");
+                  }
+                }}>Use these invariants</button>
                 <label className="field">Upload JSON
-                  <input
-                    type="file"
-                    accept="application/json,.json"
-                    onChange={async (e) => {
-                      const file = e.target.files?.[0];
-                      if (!file) return;
-                      if (file.size > 64000) {
-                        setStatus("Specification is larger than 64 KB.");
-                        setStatusKind("error");
-                        return;
-                      }
-                      setSpecText(await file.text());
-                    }}
-                  />
+                  <input type="file" accept="application/json,.json" onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    if (file.size > 64000) {
+                      setStatus("Specification is larger than 64 KB.");
+                      setStatusKind("error");
+                      return;
+                    }
+                    setSpecText(await file.text());
+                  }} />
                 </label>
               </div>
             </>
           )}
 
+          {view === "history" && (
+            <>
+              <p className="explain">Runs are stored for the signed-in viewer. Preview traffic is kept apart from the published app.</p>
+              {runs.length === 0 && <div className="empty">No saved runs yet. A search stores its result here.</div>}
+              {runs.length > 0 && (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>When</th>
+                        <th>Ledger</th>
+                        <th className="num">Seed</th>
+                        <th className="num">Findings</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {runs.map((run) => (
+                        <tr key={run.id}>
+                          <td className="clock">{run.createdAt.replace("T", " ").slice(0, 16)}</td>
+                          <td>{run.systemName}</td>
+                          <td className="num">{run.seed}</td>
+                          <td className="num">{run.findingCount}</td>
+                          <td><button onClick={() => void openRun(run.id)}>Open</button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              <div className="toolbar">
+                <label className="field">Run A
+                  <select value={diffA} onChange={(e) => setDiffA(e.target.value)}>
+                    <option value="">Select</option>
+                    {runs.map((run) => <option key={run.id} value={run.id}>{run.systemName} · {run.findingCount} findings</option>)}
+                  </select>
+                </label>
+                <label className="field">Run B
+                  <select value={diffB} onChange={(e) => setDiffB(e.target.value)}>
+                    <option value="">Select</option>
+                    {runs.map((run) => <option key={run.id} value={run.id}>{run.systemName} · {run.findingCount} findings</option>)}
+                  </select>
+                </label>
+                <button onClick={() => void runDiff()} disabled={!diffA || !diffB}>Diff runs</button>
+              </div>
+              {diffRows && (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Invariant</th>
+                        <th>Change</th>
+                        <th className="num">Impact A</th>
+                        <th className="num">Impact B</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {diffRows.map((row) => (
+                        <tr key={row.invariant}>
+                          <td>{row.invariant}</td>
+                          <td>{row.change}</td>
+                          <td className="num">{row.impactA == null ? "—" : money(row.impactA, row.currency)}</td>
+                          <td className="num">{row.impactB == null ? "—" : money(row.impactB, row.currency)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+
           {view === "cli" && (
             <div className="explain">
-              <p>Run the same engine in CI. Sample ledgers are local fixtures.</p>
-              <pre className="mono">{`npx tsx src/cli/index.ts systems
-npx tsx src/cli/index.ts run --system northstar --seed 11 --budget 160 --json
-npx tsx src/cli/index.ts run --spec ./examples/specs/stacked-coupons.json
-npx tsx src/cli/index.ts run --adapter ./examples/adapter.mjs
-npx tsx src/cli/index.ts compare --a clearwater --b northstar
-npx tsx src/cli/index.ts emit-test --finding finding.json --out regression.test.ts`}</pre>
-              <p>Exit code 1 means at least one invariant failed. Adapters are loaded only by this CLI, on the machine that owns the billing code.</p>
+              <p>Run the same engine in CI. Adapters and the HTTP adapter stay on your machine.</p>
+              <pre className="mono">{`npx tsx src/cli/index.ts run --system northstar --seed 11 --budget 160 --junit report.xml --sarif report.sarif
+npx tsx src/cli/index.ts benchmark --system northstar
+npx tsx src/cli/index.ts run --adapter ./examples/subscription-engine-adapter.mjs --invariants ./examples/invariants/renewal-period.json
+npx tsx examples/http-billing-server.mjs
+npx tsx src/cli/index.ts run --http http://127.0.0.1:8791 --budget 24`}</pre>
+              <p>Exit code 1 means at least one invariant failed. The adapter contract is in docs/adapter.md.</p>
             </div>
           )}
 
-          {help && (
-            <p className="help">
-              Keyboard: <kbd>r</kbd> run search, <kbd>j</kbd> <kbd>k</kbd> move between findings, <kbd>e</kbd> export the selected test, <kbd>?</kbd> hide this line.
-            </p>
-          )}
+          {help && <p className="help">Keyboard: <kbd>r</kbd> run search, <kbd>j</kbd> <kbd>k</kbd> move between findings, <kbd>e</kbd> export the selected test, <kbd>?</kbd> hide this line.</p>}
           {!help && <p className="help">Press <kbd>?</kbd> for keyboard shortcuts.</p>}
         </main>
       </div>
@@ -583,35 +795,35 @@ function CompareTable({ raw }: { raw: string }) {
   return (
     <>
       <p className="explain">
-        {data.differing} of {data.journeys} journeys differ.         Total cash delta {money(data.totalDeltaMinor)}.
+        {data.differing} of {data.journeys} journeys differ. Total cash delta {money(data.totalDeltaMinor)}.
         Median {money(data.medianDeltaMinor)}. Largest absolute delta {money(data.maxAbsDeltaMinor)}.
         Invariants only on A: {data.onlyA.join(", ") || "none"}. Only on B: {data.onlyB.join(", ") || "none"}.
       </p>
       <div className="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th className="num">Journey</th>
-            <th className="num">Cash A</th>
-            <th className="num">Cash B</th>
-            <th className="num">Delta</th>
-            <th>Failed A</th>
-            <th>Failed B</th>
-          </tr>
-        </thead>
-        <tbody>
-          {data.rows.map((row) => (
-            <tr key={row.index}>
-              <td className="num">{row.index + 1}</td>
-              <td className="num">{money(row.collectedA)}</td>
-              <td className="num">{money(row.collectedB)}</td>
-              <td className={`num ${row.deltaMinor > 0 ? "delta-pos" : row.deltaMinor < 0 ? "delta-neg" : ""}`}>{money(row.deltaMinor)}</td>
-              <td>{row.failedA ?? "—"}</td>
-              <td>{row.failedB ?? "—"}</td>
+        <table>
+          <thead>
+            <tr>
+              <th className="num">Journey</th>
+              <th className="num">Cash A</th>
+              <th className="num">Cash B</th>
+              <th className="num">Delta</th>
+              <th>Failed A</th>
+              <th>Failed B</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {data.rows.map((row) => (
+              <tr key={row.index}>
+                <td className="num">{row.index + 1}</td>
+                <td className="num">{money(row.collectedA)}</td>
+                <td className="num">{money(row.collectedB)}</td>
+                <td className={`num ${row.deltaMinor > 0 ? "delta-pos" : row.deltaMinor < 0 ? "delta-neg" : ""}`}>{money(row.deltaMinor)}</td>
+                <td>{row.failedA ?? "—"}</td>
+                <td>{row.failedB ?? "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </div>
     </>
   );

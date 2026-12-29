@@ -1,8 +1,11 @@
 import { getSample } from "../../../src/engine/catalog";
+import { InvariantError, parseCustomInvariants } from "../../../src/engine/custom";
 import { runSearch } from "../../../src/engine/search";
 import { parseCatalogSpec, SpecError } from "../../../src/engine/spec";
 import { CONSTRAINTS } from "../../../src/engine/types";
 import { rejectRemoteFields, WEB_LIMITS } from "../../../src/server/limits";
+import { saveRun } from "../../../src/server/runs";
+import { viewerKey } from "../../../src/server/viewer";
 
 export const dynamic = "force-dynamic";
 
@@ -20,6 +23,7 @@ export async function POST(request: Request) {
   const budget = Number(body.budget ?? 160);
   const maxEvents = Number(body.maxEvents ?? 20);
   const constraints = Array.isArray(body.constraints) ? body.constraints.map(String) : [];
+  const strategy = body.strategy === "random" ? "random" : "guided";
   if (!Number.isInteger(seed) || seed < 0 || seed > 1_000_000_000) {
     return Response.json({ error: "seed must be an integer." }, { status: 400 });
   }
@@ -36,20 +40,40 @@ export async function POST(request: Request) {
   }
 
   try {
-    const catalog = body.spec
-      ? parseCatalogSpec(body.spec)
-      : getSample(String(body.systemId ?? ""));
+    const catalog = body.spec ? parseCatalogSpec(body.spec) : getSample(String(body.systemId ?? ""));
     if (!catalog) return Response.json({ error: "Unknown sample system." }, { status: 400 });
+    let customInvariants = undefined;
+    if (body.invariants != null) {
+      const encoded = JSON.stringify(body.invariants);
+      if (encoded.length > WEB_LIMITS.maxInvariantBytes) {
+        return Response.json({ error: "Custom invariants are larger than 8 KB." }, { status: 400 });
+      }
+      customInvariants = parseCustomInvariants(body.invariants);
+    }
     const result = runSearch(catalog, {
       seed,
       budget,
       maxEvents,
       constraints,
       adversarialRate: 0.18,
+      strategy,
+      customInvariants,
     });
-    return Response.json({ result, catalog: { id: catalog.id, name: catalog.name, sample: catalog.sample } }, { headers: { "cache-control": "no-store" } });
+    let runId: string | null = null;
+    const viewer = await viewerKey(request);
+    if (!(viewer instanceof Response)) {
+      try {
+        runId = await saveRun(viewer, result);
+      } catch {
+        runId = null;
+      }
+    }
+    return Response.json(
+      { result, runId, catalog: { id: catalog.id, name: catalog.name, sample: catalog.sample } },
+      { headers: { "cache-control": "no-store" } },
+    );
   } catch (error) {
-    const message = error instanceof SpecError ? error.message : "Search failed.";
+    const message = error instanceof SpecError || error instanceof InvariantError ? error.message : "Search failed.";
     return Response.json({ error: message }, { status: 400 });
   }
 }

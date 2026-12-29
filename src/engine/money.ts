@@ -28,8 +28,8 @@ export function formatMoney(amountMinor: number, currency: Currency): string {
   const digits = MINOR_DIGITS[currency];
   const sign = amountMinor < 0 ? "-" : "";
   const abs = Math.abs(amountMinor);
-  if (digits === 0) return `${sign}${currency} ${abs}`;
-  const whole = Math.floor(abs / 10 ** digits);
+  if (digits === 0) return `${sign}${currency} ${abs.toLocaleString("en-US")}`;
+  const whole = Math.floor(abs / 10 ** digits).toLocaleString("en-US");
   const frac = String(abs % 10 ** digits).padStart(digits, "0");
   return `${sign}${currency} ${whole}.${frac}`;
 }

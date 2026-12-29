@@ -228,7 +228,13 @@ export interface Finding {
   shrunk: BillingEvent[];
   shrinkSteps: number;
   replayMatched: boolean;
+  fingerprint?: string;
+  groupId?: string;
+  rootCause?: string;
+  foundAtSequence?: number;
 }
+
+export type SearchStrategy = "guided" | "random";
 
 export interface SearchOptions {
   seed: number;
@@ -237,6 +243,17 @@ export interface SearchOptions {
   constraints: string[];
   adversarialRate: number;
   stopOnFirstPerInvariant?: boolean;
+  strategy?: SearchStrategy;
+  customInvariants?: import("./custom").CustomInvariant[];
+}
+
+export interface FindingGroup {
+  id: string;
+  invariant: string;
+  rootCause: string;
+  findingIds: string[];
+  impactMinor: number;
+  currency: Currency;
 }
 
 export interface SearchProgress {
@@ -256,6 +273,9 @@ export interface SearchResult {
   findings: Finding[];
   coverage: Record<string, number>;
   clean: boolean;
+  strategy?: SearchStrategy;
+  groups?: FindingGroup[];
+  corpusSize?: number;
 }
 
 export const CONSTRAINTS = [

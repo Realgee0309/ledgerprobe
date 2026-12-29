@@ -1,11 +1,11 @@
 import type { Metadata } from "next";
-import { IBM_Plex_Mono, IBM_Plex_Sans } from "next/font/google";
+import { IBM_Plex_Mono, Source_Serif_4 } from "next/font/google";
 import "./globals.css";
 
-const sans = IBM_Plex_Sans({
+const serif = Source_Serif_4({
   subsets: ["latin"],
-  weight: ["400", "500", "600"],
-  variable: "--font-sans",
+  weight: ["400", "600"],
+  variable: "--font-serif",
 });
 
 const mono = IBM_Plex_Mono({
@@ -22,9 +22,7 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
-      <body className={`${sans.variable} ${mono.variable}`} style={{ fontFamily: "var(--font-sans), IBM Plex Sans, sans-serif" }}>
-        {children}
-      </body>
+      <body className={`${serif.variable} ${mono.variable}`}>{children}</body>
     </html>
   );
 }

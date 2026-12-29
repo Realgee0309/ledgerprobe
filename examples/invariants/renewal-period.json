@@ -1,0 +1,18 @@
+{
+  "invariants": [
+    {
+      "id": "renewal_period_matches",
+      "title": "A renewal invoice covers the same period the subscription stores",
+      "direction": "books_unbalanced",
+      "require": { "path": "derived.periodMismatchCount", "eq": 0 },
+      "impactMinor": 0
+    },
+    {
+      "id": "credit_stays_non_negative",
+      "title": "Customer credit does not go negative",
+      "direction": "customer_overcharged",
+      "require": { "path": "customer.creditMinor", "gte": 0 },
+      "impactPath": "customer.creditMinor"
+    }
+  ]
+}

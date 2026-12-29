@@ -4,23 +4,31 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { compareCatalogs } from "../engine/compare";
 import { getSample, listSamples } from "../engine/catalog";
+import { parseCustomInvariants, InvariantError, type CustomInvariant } from "../engine/custom";
 import { emitRegressionTest } from "../engine/emit";
 import { estimateExposure } from "../engine/exposure";
 import { executeSequence } from "../engine/execute";
+import { formatMoney } from "../engine/money";
+import { runBenchmark } from "../engine/benchmark";
+import { toJUnit, toSarif } from "../engine/report";
 import { runSearch } from "../engine/search";
 import { parseCatalogJson, SpecError } from "../engine/spec";
 import { replayTimeline } from "../engine/timeline";
-import type { BillingCatalog, BillingSystem, Finding } from "../engine/types";
+import type { BillingCatalog, BillingSystem, Finding, SearchStrategy } from "../engine/types";
 import { CONSTRAINTS } from "../engine/types";
+import { createHttpSystem } from "./http-adapter";
+import { closeHttpWorker } from "./sync-http";
 
 function usage(): string {
   return `LedgerProbe — search billing sequences for money-losing invariant failures
 
 Usage:
   ledgerprobe systems
-  ledgerprobe run --system <id> [--seed 1] [--budget 240] [--constraint <id>] [--json]
+  ledgerprobe run --system <id> [--seed 1] [--budget 240] [--strategy guided|random] [--constraint <id>] [--invariants file.json] [--junit out.xml] [--sarif out.sarif] [--json]
   ledgerprobe run --spec <file.json> [--seed 1] [--budget 240] [--json]
-  ledgerprobe run --adapter <file.mjs> [--seed 1] [--budget 240] [--json]
+  ledgerprobe run --adapter <file.mjs> [--invariants file.json] [--seed 1] [--budget 240] [--json]
+  ledgerprobe run --http <url> [--invariants file.json] [--seed 1] [--budget 40] [--json]
+  ledgerprobe benchmark --system <id> [--seed 11] [--budget 48] [--json]
   ledgerprobe compare --a <id|spec.json> --b <id|spec.json> [--seed 7] [--json]
   ledgerprobe replay --finding <finding.json>
   ledgerprobe expose --finding <finding.json> [--customers 10000] [--trials 80]
@@ -29,7 +37,7 @@ Usage:
 Constraints: ${CONSTRAINTS.join(", ")}
 
 Exit codes: 0 clean, 1 findings, 2 usage or input error.
-Adapters run only in this CLI, on your machine. The hosted app never loads them.`;
+Adapters and --http run only in this CLI, on your machine. The hosted app never loads them and never calls a URL.`;
 }
 
 function arg(flag: string): string | undefined {
@@ -64,13 +72,21 @@ async function loadAdapter(adapterPath: string): Promise<{ catalog: BillingCatal
     throw new Error("Adapter must export createSystem()");
   }
   const probe = mod.createSystem() as BillingSystem;
-  if (!probe?.catalog || typeof probe.apply !== "function" || typeof probe.snapshot !== "function") {
+  if (!probe?.catalog || typeof probe.apply !== "function" || typeof probe.snapshot !== "function" || typeof probe.reset !== "function") {
     throw new Error("createSystem() must return catalog, apply, snapshot, and reset");
   }
   return {
     catalog: probe.catalog,
     factory: () => mod.createSystem() as BillingSystem,
   };
+}
+
+async function loadInvariants(): Promise<CustomInvariant[]> {
+  const file = arg("--invariants");
+  if (!file) return [];
+  const text = await readFile(file, "utf8");
+  if (text.length > 32_000) throw new InvariantError("Invariant file is larger than 32 KB.");
+  return parseCustomInvariants(JSON.parse(text));
 }
 
 async function main(): Promise<number> {
@@ -90,17 +106,27 @@ async function main(): Promise<number> {
   if (cmd === "run") {
     const seed = Number(arg("--seed") ?? "1");
     const budget = Number(arg("--budget") ?? "240");
+    const strategy = (arg("--strategy") ?? "guided") as SearchStrategy;
     const constraints = args("--constraint");
     if (!Number.isInteger(seed) || !Number.isInteger(budget) || budget < 1 || budget > 5000) {
       console.error("seed and budget must be integers, budget 1..5000");
       return 2;
     }
+    if (strategy !== "guided" && strategy !== "random") {
+      console.error("strategy must be guided or random");
+      return 2;
+    }
     let catalog: BillingCatalog;
     let factory: (() => BillingSystem) | undefined;
     const adapter = arg("--adapter");
+    const http = arg("--http");
     const spec = arg("--spec");
     const system = arg("--system");
-    if (adapter) {
+    if (http) {
+      const remote = createHttpSystem(http);
+      catalog = remote.catalog;
+      factory = () => createHttpSystem(http);
+    } else if (adapter) {
       const loaded = await loadAdapter(adapter);
       catalog = loaded.catalog;
       factory = loaded.factory;
@@ -114,25 +140,57 @@ async function main(): Promise<number> {
       }
       catalog = found;
     } else {
-      console.error("run requires --system, --spec, or --adapter");
+      console.error("run requires --system, --spec, --adapter, or --http");
       return 2;
     }
 
-    const result = runSearch(catalog, { seed, budget, constraints }, { systemFactory: factory });
+    const customInvariants = await loadInvariants();
+    const result = runSearch(catalog, { seed, budget, constraints, strategy, customInvariants }, { systemFactory: factory });
     if (has("--json")) {
       console.log(JSON.stringify(result, null, 2));
     } else {
-      console.log(`${result.systemName}: ${result.sequencesRun} sequences, seed ${result.seed}, ${result.durationMs} ms`);
+      console.log(`${result.systemName}: ${result.sequencesRun} sequences, seed ${result.seed}, ${result.strategy}, ${result.durationMs} ms`);
       if (result.clean) console.log("No invariant failed.");
+      for (const group of result.groups ?? []) {
+        console.log(`\n${group.invariant}  ${group.findingIds.length} finding(s)  ${formatMoney(group.impactMinor, group.currency)}`);
+        console.log(group.rootCause);
+      }
       for (const finding of result.findings) {
-        console.log(`\n${finding.invariant}  impact ${finding.impactMinor} ${finding.currency}`);
+        console.log(`\n${finding.invariant}  impact ${formatMoney(finding.impactMinor, finding.currency)}`);
         console.log(finding.explanation);
         console.log(`shrunk ${finding.originalLength} -> ${finding.shrunk.length} events`);
       }
     }
     const out = arg("--out");
     if (out) await writeFile(out, JSON.stringify(result, null, 2));
+    const junit = arg("--junit");
+    if (junit) await writeFile(junit, toJUnit(result));
+    const sarif = arg("--sarif");
+    if (sarif) await writeFile(sarif, toSarif(result));
     return result.clean ? 0 : 1;
+  }
+
+  if (cmd === "benchmark") {
+    const system = arg("--system") ?? "northstar";
+    const catalog = getSample(system);
+    if (!catalog) {
+      console.error(`Unknown system ${system}`);
+      return 2;
+    }
+    const report = runBenchmark(catalog, {
+      seed: Number(arg("--seed") ?? "11"),
+      budget: Number(arg("--budget") ?? "48"),
+    });
+    if (has("--json")) console.log(JSON.stringify(report, null, 2));
+    else {
+      console.log(`${report.systemId}: guided versus random, seed ${report.seed}, budget ${report.budget}`);
+      for (const item of report.cases) {
+        console.log(`${item.invariant}\tguided median ${item.guidedMedian ?? "miss"}\trandom median ${item.randomMedian ?? "miss"}`);
+      }
+      console.log(report.guidedFaster ? "Guided search found each seeded bug in fewer sequences." : "Guided search was not faster on every seeded bug in this run.");
+      console.log(report.note);
+    }
+    return report.guidedFaster ? 0 : 1;
   }
 
   if (cmd === "compare") {
@@ -150,7 +208,7 @@ async function main(): Promise<number> {
     if (has("--json")) console.log(JSON.stringify(report, null, 2));
     else {
       console.log(`${report.systemA} vs ${report.systemB}: ${report.differing}/${report.journeys} journeys differ`);
-      console.log(`total cash delta ${report.totalDeltaMinor} ${report.currency} minor units`);
+      console.log(`total cash delta ${formatMoney(report.totalDeltaMinor, report.currency as "USD" | "EUR" | "JPY")}`);
       console.log(`only ${report.systemA}: ${report.onlyA.join(", ") || "none"}`);
       console.log(`only ${report.systemB}: ${report.onlyB.join(", ") || "none"}`);
     }
@@ -172,7 +230,7 @@ async function main(): Promise<number> {
     const steps = replayTimeline(catalog, finding.shrunk);
     for (const step of steps) {
       const flag = step.violations.length ? `  FAIL ${step.violations[0]!.invariant}` : "";
-      console.log(`${String(step.index).padStart(2, " ")}  ${step.label}  cash ${step.cashCollectedMinor}${flag}`);
+      console.log(`${String(step.index).padStart(2, " ")}  ${step.label}  cash ${formatMoney(step.cashCollectedMinor, finding.currency)}${flag}`);
     }
     const last = executeSequence(catalog, finding.shrunk);
     return last.violation ? 1 : 0;
@@ -190,18 +248,11 @@ async function main(): Promise<number> {
       console.error("unknown system on finding");
       return 2;
     }
-    const report = estimateExposure(catalog, finding, {
-      customers: Number(arg("--customers") ?? "10000"),
-      trials: Number(arg("--trials") ?? "80"),
-      seed: finding.seed,
-    } as { customerCount?: number; trials?: number; seed?: number });
-    // estimateExposure expects customerCount
     const fixed = estimateExposure(catalog, finding, {
       customerCount: Number(arg("--customers") ?? "10000"),
       trials: Number(arg("--trials") ?? "80"),
       seed: finding.seed,
     });
-    void report;
     console.log(JSON.stringify(fixed, null, 2));
     return 0;
   }
@@ -224,9 +275,13 @@ async function main(): Promise<number> {
 }
 
 main().then(
-  (code) => process.exit(code),
+  (code) => {
+    closeHttpWorker();
+    process.exit(code);
+  },
   (error: unknown) => {
-    const message = error instanceof SpecError || error instanceof Error ? error.message : String(error);
+    closeHttpWorker();
+    const message = error instanceof SpecError || error instanceof InvariantError || error instanceof Error ? error.message : String(error);
     console.error(message);
     process.exit(2);
   },

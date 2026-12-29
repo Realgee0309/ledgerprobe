@@ -2,15 +2,19 @@
 
 LedgerProbe searches a billing ledger for customer-event sequences that break financial invariants. It shrinks each failure to a short sequence, explains the money impact, and writes a regression test.
 
-The hosted app runs the same engine as the CLI. It interprets sample ledgers and uploaded specifications. It does not execute uploaded code, load adapters, or call external billing APIs.
+The hosted app runs the same engine as the CLI. It interprets sample ledgers, uploaded specifications, and custom invariant documents. It does not execute uploaded code, load adapters, or call external billing APIs.
 
 ## What it does
 
 - Generates seeded customer journeys: signup, subscribe, upgrade, downgrade, coupons, credits, usage, partial refunds, duplicate payment webhooks, month-end, leap day, and timezone boundaries.
 - Mixes ordinary customer behavior with a configurable rate of adversarial payment events.
 - Checks invariants after every event, including ledger balance, journal replay, refund caps, payment idempotency, usage tiers, proration bounds, and no-op period splits.
-- Uses constraint-guided search: pin a constraint, or let the search raise the weight of patterns that have failed or have barely been exercised.
-- Shrinks a failing sequence by dropping events and simplifying amounts, then replays the shrunk sequence.
+- Uses coverage-guided search. Constructed schedules pin month-end, leap-day, upgrade, coupon, refund, webhook, and usage edges. Sequences that reach a new ledger state enter a corpus and are mutated. `--strategy random` keeps the older generator for comparison.
+- Shrinks a failing sequence by dropping events, simplifying amounts, and pulling timestamps back, then replays the shrunk sequence.
+- Deduplicates findings by the shrunk event shape and groups them by root cause.
+- Replays a finding against the same catalog with the intended rules and shows the first cash divergence.
+- Stores each hosted search for the signed-in viewer, and can diff two saved runs.
+- Writes JUnit and SARIF from the CLI.
 - Compares two pricing ledgers on the same journeys and reports cash deltas plus invariants that fail on only one side.
 - Estimates revenue exposure by replaying the failing invariant across seeded journeys and scaling the hit rate to a customer count, with a Wilson interval.
 - Emits a Vitest regression that fails while the invariant is broken.
@@ -30,12 +34,19 @@ npx tsx src/cli/index.ts systems
 npx tsx src/cli/index.ts run --system northstar --seed 11 --budget 160
 npx tsx src/cli/index.ts run --spec ./examples/specs/stacked-coupons.json --constraint stacked_coupons
 npx tsx src/cli/index.ts run --adapter ./examples/adapter.mjs
+npx tsx src/cli/index.ts run --adapter ./examples/subscription-engine-adapter.mjs --invariants ./examples/invariants/renewal-period.json --budget 36
+npx tsx examples/http-billing-server.mjs
+npx tsx src/cli/index.ts run --http http://127.0.0.1:8791 --budget 24
+npx tsx src/cli/index.ts benchmark --system northstar
+npx tsx src/cli/index.ts run --system northstar --junit report.xml --sarif report.sarif
 npx tsx src/cli/index.ts compare --a clearwater --b northstar
 ```
 
 `run` exits 0 when no invariant fails, 1 when it finds a failure, and 2 on bad input. That is the CI contract.
 
-To test your own code, export `createSystem()` from a local module. The returned object must provide `catalog`, `reset()`, `apply(event)`, and `snapshot()`. Adapters run only in the CLI, on your machine.
+To test your own code, export `createSystem()` from a local module. The returned object must provide `catalog`, `reset()`, `apply(event)`, and `snapshot()`. The contract, the HTTP form, and the custom-invariant document are in [docs/adapter.md](docs/adapter.md). Adapters and `--http` run only in the CLI, on your machine.
+
+The worked example wraps [subscription-engine](https://github.com/lifetose/subscription-engine) 0.1.1, an MIT library that runs locally with no database and no payment provider. The example server binds `127.0.0.1`. Search output from that library is whatever the invariants report on your machine.
 
 ## Sample data
 
@@ -63,7 +74,12 @@ Upload a JSON document with plans, coupons, usage tiers, `intended` rules, and `
 - The hosted search is capped at 360 sequences. The CLI allows a larger budget.
 - Month-end impact is an estimate of the shifted days, not a cash posting.
 - Time zones use the host `Intl` database. The sample clock starts in January 2024 so leap day is reachable.
-- The web app keeps results in the browser session. It does not store findings on a server.
+- The hosted app stores search results for the signed-in viewer. It keeps at most 30 runs. Preview hosts are stored separately from the published app.
+- The HTTP adapter calls only the origin passed to `--http`. It is not available in the hosted app.
+- Custom invariants are predicates over a snapshot. They cannot run code.
+- The subscription-engine adapter judges that library through a journal this project writes. It does not cover coupons, usage tiers, or tax, because the library does not implement them.
+- Guided search is faster than random search on the seeded sample bugs in `ledgerprobe benchmark`. That comparison is not a claim about every billing system.
+- A published database is required for history to survive a restart. Local development uses PGlite.
 
 ## Ideas taken from other work
 
@@ -82,4 +98,4 @@ X search was not available on the connected account (`developer.billing.write` w
 
 ## Libraries
 
-Runtime and tooling dependencies are Next.js, React, TypeScript, Vitest, and tsx. Their licenses are the ones published with those packages. LedgerProbe does not vendor their source.
+Runtime and tooling dependencies are Next.js, React, TypeScript, Vitest, tsx, `pg`, `@electric-sql/pglite`, and `subscription-engine`. Their licenses are the ones published with those packages. LedgerProbe does not vendor their source. The subscription-engine adapter is original code written against that library's public API.

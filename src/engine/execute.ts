@@ -1,4 +1,5 @@
 import { createSystem } from "./billing";
+import { checkCustomInvariants, type CustomInvariant } from "./custom";
 import { checkInvariants } from "./invariants";
 import type { BillingCatalog, BillingEvent, BillingSystem, Snapshot, Violation } from "./types";
 
@@ -9,7 +10,12 @@ export interface Execution {
   failedAt: number;
 }
 
-export function executeSequence(catalog: BillingCatalog, sequence: BillingEvent[], system?: BillingSystem): Execution {
+export function executeSequence(
+  catalog: BillingCatalog,
+  sequence: BillingEvent[],
+  system?: BillingSystem,
+  customInvariants: CustomInvariant[] = [],
+): Execution {
   const target = system ?? createSystem(catalog);
   target.reset();
   let last: Violation[] = [];
@@ -22,6 +28,10 @@ export function executeSequence(catalog: BillingCatalog, sequence: BillingEvent[
     target.apply(event);
     const snap = target.snapshot();
     const violations = checkInvariants(catalog, snap, i);
+    if (customInvariants.length > 0) {
+      const currency = snap.customer?.currency ?? catalog.settlementCurrency;
+      violations.push(...checkCustomInvariants(customInvariants, snap, i, currency));
+    }
     if (catalog.intended.resetUsageEachPeriod) {
       const fresh = snap.invoices.slice(before).filter((inv) => inv.kind === "usage");
       for (const invoice of fresh) {
@@ -52,6 +62,7 @@ export function scanInvariant(
   catalog: BillingCatalog,
   sequence: BillingEvent[],
   invariant: string,
+  customInvariants: CustomInvariant[] = [],
 ): Violation | null {
   const target = createSystem(catalog);
   target.reset();
@@ -63,7 +74,12 @@ export function scanInvariant(
     const before = target.snapshot().invoices.length;
     target.apply(event);
     const snap = target.snapshot();
-    const hit = checkInvariants(catalog, snap, i).find((v) => v.invariant === invariant);
+    const checked = checkInvariants(catalog, snap, i);
+    if (customInvariants.length > 0) {
+      const currency = snap.customer?.currency ?? catalog.settlementCurrency;
+      checked.push(...checkCustomInvariants(customInvariants, snap, i, currency));
+    }
+    const hit = checked.find((v) => v.invariant === invariant);
     if (hit) return hit;
     if (invariant === "usage_period_reset" && catalog.intended.resetUsageEachPeriod) {
       const fresh = snap.invoices.slice(before).filter((inv) => inv.kind === "usage");
@@ -87,8 +103,14 @@ export function scanInvariant(
   return null;
 }
 
-export function stillFails(catalog: BillingCatalog, sequence: BillingEvent[], invariant: string, systemFactory?: () => BillingSystem): boolean {
-  const execution = executeSequence(catalog, sequence, systemFactory?.());
+export function stillFails(
+  catalog: BillingCatalog,
+  sequence: BillingEvent[],
+  invariant: string,
+  systemFactory?: () => BillingSystem,
+  customInvariants: CustomInvariant[] = [],
+): boolean {
+  const execution = executeSequence(catalog, sequence, systemFactory?.(), customInvariants);
   if (execution.violations.some((v) => v.invariant === invariant)) return true;
   // executeSequence stops at the first violation, which may be a different invariant.
   // Walk again and accept the target invariant even if another one appears first.
@@ -102,7 +124,12 @@ export function stillFails(catalog: BillingCatalog, sequence: BillingEvent[], in
     const before = target.snapshot().invoices.length;
     target.apply(event);
     const snap = target.snapshot();
-    if (checkInvariants(catalog, snap, i).some((v) => v.invariant === invariant)) return true;
+    const checked = checkInvariants(catalog, snap, i);
+    if (customInvariants.length > 0) {
+      const currency = snap.customer?.currency ?? catalog.settlementCurrency;
+      checked.push(...checkCustomInvariants(customInvariants, snap, i, currency));
+    }
+    if (checked.some((v) => v.invariant === invariant)) return true;
     if (invariant === "usage_period_reset" && catalog.intended.resetUsageEachPeriod) {
       const fresh = snap.invoices.slice(before).filter((inv) => inv.kind === "usage");
       for (const invoice of fresh) {

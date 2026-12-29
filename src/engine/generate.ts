@@ -45,7 +45,7 @@ export function generateSequence(ctx: GenerateContext): BillingEvent[] {
   if (ctx.constraints.includes("full_discount_upgrade") || rng.chance(0.12)) subscribeCoupons.push("FREE");
   else if (ctx.constraints.includes("stacked_coupons") || rng.chance(0.18)) {
     subscribeCoupons.push("STACK60", "SAVE20");
-  } else if (rng.chance(0.2)) subscribeCoupons.push(rng.pick(catalog.coupons).code);
+  } else if (catalog.coupons.length > 0 && rng.chance(0.2)) subscribeCoupons.push(rng.pick(catalog.coupons).code);
 
   let t = start;
   events.push({ type: "subscribe", at: t, planId: plan.id, couponCodes: subscribeCoupons });
@@ -107,6 +107,7 @@ export function generateSequence(ctx: GenerateContext): BillingEvent[] {
         subscribedPlan = next.id;
       }
     } else if (roll === "coupon") {
+      if (catalog.coupons.length === 0) continue;
       const code = ctx.constraints.includes("stacked_coupons") ? rng.pick(["STACK60", "TENOFF", "SAVE20"]) : rng.pick(catalog.coupons).code;
       events.push({ type: "apply_coupon", at: t, code });
     } else if (roll === "refund") {
