@@ -1,0 +1,31 @@
+{
+  "id": "stacked-coupons",
+  "name": "Stacked coupon specification",
+  "summary": "Sample specification, not production data. Independent percent coupons are not capped at the subtotal.",
+  "settlementCurrency": "USD",
+  "fxToCustomer": "1",
+  "plans": [
+    { "id": "starter", "name": "Starter", "priceMinor": 2000, "interval": "month" },
+    { "id": "growth", "name": "Growth", "priceMinor": 4900, "interval": "month" },
+    { "id": "scale", "name": "Scale", "priceMinor": 12000, "interval": "month" }
+  ],
+  "coupons": [
+    { "code": "STACK60", "kind": "percent", "value": 60, "duration": "forever" },
+    { "code": "SAVE20", "kind": "percent", "value": 20, "duration": "forever" },
+    { "code": "TENOFF", "kind": "amount", "value": 1000, "duration": "forever" }
+  ],
+  "usageTiers": [
+    { "from": 1, "to": 100, "unitPriceMinor": 10 },
+    { "from": 101, "to": 1000, "unitPriceMinor": 7 },
+    { "from": 1001, "to": null, "unitPriceMinor": 4 }
+  ],
+  "intended": {
+    "couponStacking": "sequential",
+    "capDiscountAtSubtotal": true
+  },
+  "rules": {
+    "couponStacking": "independent",
+    "capDiscountAtSubtotal": false,
+    "trackRefunds": true
+  }
+}

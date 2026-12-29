@@ -1,0 +1,9 @@
+node_modules
+.next
+dist
+coverage
+*.tsbuildinfo
+.pglite
+.DS_Store
+.env
+.env.*
