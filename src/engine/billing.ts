@@ -25,7 +25,14 @@ import type {
   UsageTier,
 } from "./types";
 
-const ACCOUNTS = ["cash", "receivable", "revenue", "customer_credit", "refunds"] as const;
+const ACCOUNTS = ["cash", "receivable", "revenue", "customer_credit", "refunds", "tax_payable", "prepaid_liability"] as const;
+
+export type MutationId =
+  | "tax_floor"
+  | "included_off_by_one"
+  | "prepaid_not_burned"
+  | "retry_after_paid"
+  | "concurrent_race";
 
 function clone<T>(value: T): T {
   return structuredClone(value);
@@ -47,6 +54,12 @@ export function correctRules(): BillingRules {
     reaffirmRebills: false,
     prorationCreditBasis: "amount_paid",
     billAfterCancel: false,
+    taxBasis: "net",
+    taxExemptHonored: true,
+    meterIncluded: "subtract",
+    creditBurn: "before_cash",
+    dunningRetry: "settle_once",
+    concurrentPay: "serialize",
   };
 }
 
@@ -70,9 +83,14 @@ export class LedgerBillingSystem implements BillingSystem {
   private idempotency = new Map<string, { amountMinor: number; invoiceId: string; paymentId: string }>();
   private anchorMonth = 1;
   private periodPaidBasis = 0;
+  private prepaidPurchased = 0;
+  private prepaidBurned = 0;
+  private taxPosted = 0;
+  private readonly mutation?: MutationId;
 
-  constructor(catalog: BillingCatalog) {
+  constructor(catalog: BillingCatalog, mutation?: MutationId) {
     this.catalog = catalog;
+    this.mutation = mutation;
     this.reset();
   }
 
@@ -95,6 +113,9 @@ export class LedgerBillingSystem implements BillingSystem {
     this.idempotency = new Map();
     this.anchorMonth = 1;
     this.periodPaidBasis = 0;
+    this.prepaidPurchased = 0;
+    this.prepaidBurned = 0;
+    this.taxPosted = 0;
   }
 
   apply(event: BillingEvent): void {
@@ -145,6 +166,18 @@ export class LedgerBillingSystem implements BillingSystem {
       case "reaffirm":
         this.reaffirm();
         break;
+      case "buy_credits":
+        this.buyCredits(event);
+        break;
+      case "fail_payment":
+        this.failPayment();
+        break;
+      case "retry_payment":
+        this.retryPayment(event);
+        break;
+      case "concurrent":
+        this.concurrent(event);
+        break;
     }
   }
 
@@ -164,6 +197,9 @@ export class LedgerBillingSystem implements BillingSystem {
       lastPlanChange: clone(this.lastPlanChange),
       reaffirmChargesMinor: this.reaffirmCharges,
       renewalCountThisBoundary: this.renewalCountThisBoundary,
+      prepaidPurchasedMinor: this.prepaidPurchased,
+      prepaidBurnedMinor: this.prepaidBurned,
+      taxPostedMinor: this.taxPosted,
       notes: [...this.notes],
     };
   }
@@ -208,6 +244,9 @@ export class LedgerBillingSystem implements BillingSystem {
       timezone,
       currency,
       creditMinor: 0,
+      prepaidMinor: 0,
+      taxExempt: event.taxExempt === true,
+      taxRegion: event.taxRegion && /^[A-Z]{2}$/.test(event.taxRegion) ? event.taxRegion : "US",
     };
   }
 
@@ -263,6 +302,8 @@ export class LedgerBillingSystem implements BillingSystem {
       interval: plan.interval,
       listPriceMinor: plan.priceMinor,
       amountPaidForPeriodMinor: 0,
+      graceUntil: 0,
+      dunningAttempts: 0,
     };
     this.usageUnits = 0;
     this.periodPaidBasis = 0;
@@ -324,20 +365,57 @@ export class LedgerBillingSystem implements BillingSystem {
       lines.push({ description: "discount", amountMinor: -discount, kind: "discount" });
     }
     const priced = this.priceInCustomerCurrency(netSettlement, lines);
+    const taxed = this.withTax(priced.total, priced.lines, settlementPrice, discount);
     const invoice = this.pushInvoice({
       kind,
       periodStart: this.subscription.periodStart,
       periodEnd: this.subscription.periodEnd,
-      lines: priced.lines,
+      lines: taxed.lines,
       subtotalMinor: settlementPrice,
       discountMinor: discount,
-      totalMinor: priced.total,
+      taxMinor: taxed.taxMinor,
+      taxRateBps: taxed.taxRateBps,
+      totalMinor: taxed.total,
       coupons: [...this.subscription.coupons],
       usageUnits: 0,
+      billableUnits: 0,
+      pastDue: false,
+      prepaidAppliedMinor: 0,
     });
     this.consumeOnceCoupons();
     this.applyCustomerCredit(invoice);
+    this.applyPrepaid(invoice);
     return invoice;
+  }
+
+  private taxRateBps(): number {
+    if (!this.customer) return 0;
+    if (this.customer.taxExempt && this.rules().taxExemptHonored && this.mutation !== "tax_floor") return 0;
+    if (this.customer.taxExempt && this.rules().taxExemptHonored && this.mutation === "tax_floor") {
+      // Floor mutation still honors exemption; the floor bug is rounding only.
+      return 0;
+    }
+    return Math.max(0, this.catalog.taxRateBps ?? 0);
+  }
+
+  private taxOn(basis: number, rateBps: number): number {
+    if (basis <= 0 || rateBps <= 0) return 0;
+    if (this.mutation === "tax_floor") return Math.floor((basis * rateBps) / 10000);
+    return mulDivRound(basis, rateBps, 10000);
+  }
+
+  private withTax(
+    netMinor: number,
+    lines: InvoiceLine[],
+    subtotalMinor: number,
+    discountMinor: number,
+  ): { total: number; lines: InvoiceLine[]; taxMinor: number; taxRateBps: number } {
+    const rate = this.taxRateBps();
+    const basis = this.rules().taxBasis === "gross" ? Math.max(0, subtotalMinor) : Math.max(0, netMinor);
+    void discountMinor;
+    const taxMinor = this.taxOn(basis, rate);
+    const nextLines = taxMinor > 0 ? [...lines, { description: "tax", amountMinor: taxMinor, kind: "tax" as const }] : lines;
+    return { total: netMinor + taxMinor, lines: nextLines, taxMinor, taxRateBps: rate };
   }
 
   private pushInvoice(input: Omit<Invoice, "id" | "status" | "currency" | "amountPaidMinor" | "amountRefundedMinor" | "createdAt">): Invoice {
@@ -352,7 +430,14 @@ export class LedgerBillingSystem implements BillingSystem {
     };
     this.invoices.push(invoice);
     if (invoice.totalMinor > 0) {
-      this.post(this.now, `invoice ${invoice.id}`, "receivable", "revenue", invoice.totalMinor, invoice.currency);
+      const tax = Math.max(0, invoice.taxMinor);
+      const net = invoice.totalMinor - tax;
+      const creditAccount = invoice.kind === "credit_pack" ? "prepaid_liability" : "revenue";
+      if (net > 0) this.post(this.now, `invoice ${invoice.id}`, "receivable", creditAccount, net, invoice.currency);
+      if (tax > 0) {
+        this.post(this.now, `tax ${invoice.id}`, "receivable", "tax_payable", tax, invoice.currency);
+        this.taxPosted += tax;
+      }
     } else if (invoice.totalMinor < 0) {
       // A negative invoice is booked as a credit to the customer and negative revenue.
       this.post(this.now, `negative invoice ${invoice.id}`, "revenue", "customer_credit", -invoice.totalMinor, invoice.currency);
@@ -378,6 +463,20 @@ export class LedgerBillingSystem implements BillingSystem {
     this.periodPaidBasis += applied;
   }
 
+  private applyPrepaid(invoice: Invoice): void {
+    if (!this.customer || invoice.totalMinor <= 0) return;
+    if (this.rules().creditBurn === "cash_and_keep" || this.mutation === "prepaid_not_burned") return;
+    const due = invoice.totalMinor - invoice.amountPaidMinor;
+    const applied = Math.min(this.customer.prepaidMinor, Math.max(0, due));
+    if (applied <= 0) return;
+    this.customer.prepaidMinor -= applied;
+    this.prepaidBurned += applied;
+    invoice.prepaidAppliedMinor += applied;
+    invoice.amountPaidMinor += applied;
+    this.post(this.now, `prepaid ${invoice.id}`, "prepaid_liability", "receivable", applied, invoice.currency);
+    if (invoice.amountPaidMinor >= invoice.totalMinor) invoice.status = "paid";
+  }
+
   private advanceClock(to: number): void {
     if (to < this.now) return;
     this.now = to;
@@ -387,6 +486,17 @@ export class LedgerBillingSystem implements BillingSystem {
   private rollPeriods(): void {
     if (!this.subscription || !this.customer) return;
     if (this.subscription.status === "canceled" && !this.rules().billAfterCancel) return;
+    if (this.subscription.status === "suspended") return;
+    if (
+      this.subscription.status === "past_due" &&
+      this.subscription.graceUntil > 0 &&
+      this.now > this.subscription.graceUntil &&
+      this.invoices.some((inv) => inv.pastDue && inv.status === "open")
+    ) {
+      this.subscription.status = "suspended";
+      this.notes.push("dunning grace expired");
+      return;
+    }
     let guard = 0;
     while (this.subscription && this.now >= this.subscription.periodEnd && guard < 36) {
       guard += 1;
@@ -444,22 +554,36 @@ export class LedgerBillingSystem implements BillingSystem {
   private billUsage(): void {
     if (!this.customer || !this.subscription) return;
     if (this.catalog.usageTiers.length === 0 || this.usageUnits <= 0) return;
-    const charge = usageCharge(this.usageUnits, this.catalog.usageTiers, this.rules().tierBound);
+    const billable = billableUnits(this.usageUnits, this.includedAllowance(), this.rules().meterIncluded);
+    const charge = usageCharge(billable, this.catalog.usageTiers, this.rules().tierBound);
     if (charge <= 0) return;
-    const lines: InvoiceLine[] = usageLines(this.usageUnits, this.catalog.usageTiers, this.rules().tierBound);
+    const lines: InvoiceLine[] = usageLines(billable, this.catalog.usageTiers, this.rules().tierBound);
     const priced = this.priceInCustomerCurrency(charge, lines);
+    const taxed = this.withTax(priced.total, priced.lines, charge, 0);
     const invoice = this.pushInvoice({
       kind: "usage",
       periodStart: this.subscription.periodStart,
       periodEnd: this.subscription.periodEnd,
-      lines: priced.lines,
+      lines: taxed.lines,
       subtotalMinor: charge,
       discountMinor: 0,
-      totalMinor: priced.total,
+      taxMinor: taxed.taxMinor,
+      taxRateBps: taxed.taxRateBps,
+      totalMinor: taxed.total,
       coupons: [],
       usageUnits: this.usageUnits,
+      billableUnits: billable,
+      pastDue: false,
+      prepaidAppliedMinor: 0,
     });
     this.applyCustomerCredit(invoice);
+    this.applyPrepaid(invoice);
+  }
+
+  private includedAllowance(): number {
+    const included = Math.max(0, this.catalog.includedUnits ?? 0);
+    if (this.mutation === "included_off_by_one") return Math.max(0, included - 1);
+    return included;
   }
 
   private changePlan(event: BillingEvent): void {
@@ -502,18 +626,24 @@ export class LedgerBillingSystem implements BillingSystem {
     let invoiceId = "";
     if (net !== 0 || lines.length > 0) {
       const creditBack = priced.total < 0 ? -priced.total : 0;
+      const taxed = creditBack > 0 ? { total: 0, lines: priced.lines, taxMinor: 0, taxRateBps: 0 } : this.withTax(Math.max(0, priced.total), priced.lines, Math.max(net, 0), 0);
       const invoice = this.pushInvoice({
         kind: "proration",
         periodStart: this.now,
         periodEnd: this.subscription.periodEnd,
-        lines: priced.lines,
+        lines: taxed.lines,
         subtotalMinor: Math.max(net, 0),
         discountMinor: 0,
+        taxMinor: taxed.taxMinor,
+        taxRateBps: taxed.taxRateBps,
         // A downgrade credit is stored as customer credit. The invoice itself stays at zero
         // so a negative total cannot be mistaken for a discount that created money.
-        totalMinor: Math.max(0, priced.total),
+        totalMinor: Math.max(0, taxed.total),
         coupons: [],
         usageUnits: 0,
+        billableUnits: 0,
+        pastDue: false,
+        prepaidAppliedMinor: 0,
       });
       invoiceId = invoice.id;
       if (creditBack > 0) {
@@ -522,6 +652,7 @@ export class LedgerBillingSystem implements BillingSystem {
         this.post(this.now, `downgrade credit ${invoice.id}`, "revenue", "customer_credit", creditBack, invoice.currency);
       } else {
         this.applyCustomerCredit(invoice);
+        this.applyPrepaid(invoice);
       }
     }
 
@@ -562,14 +693,18 @@ export class LedgerBillingSystem implements BillingSystem {
     return this.invoices.find((inv) => inv.status === "open" && inv.totalMinor > inv.amountPaidMinor);
   }
 
-  private collectPayment(event: BillingEvent, source: "pay" | "webhook"): void {
+  private raceDue: number | null = null;
+
+  private collectPayment(event: BillingEvent, source: "pay" | "webhook", allowPaid = false): void {
     if (!this.customer) return;
     const key = event.idempotencyKey ?? `${source}_${event.at}_${event.amountMinor ?? "full"}`;
-    const invoice = this.openInvoice(event.invoiceId);
+    const invoice = allowPaid
+      ? (event.invoiceId ? this.invoices.find((inv) => inv.id === event.invoiceId) : [...this.invoices].reverse().find((inv) => inv.totalMinor > 0))
+      : this.openInvoice(event.invoiceId);
     if (!invoice) return;
-    const due = invoice.totalMinor - invoice.amountPaidMinor;
-    if (due <= 0) return;
-    const amount = event.amountMinor == null ? due : Math.min(due, Math.max(0, event.amountMinor));
+    const due = this.raceDue ?? (invoice.totalMinor - invoice.amountPaidMinor);
+    if (due <= 0 && !allowPaid) return;
+    const amount = event.amountMinor == null ? Math.max(due, allowPaid ? invoice.totalMinor : 0) : Math.min(Math.max(due, 0) || (allowPaid ? invoice.totalMinor : 0), Math.max(0, event.amountMinor));
     if (amount <= 0) return;
 
     const seen = this.idempotency.get(key);
@@ -592,8 +727,17 @@ export class LedgerBillingSystem implements BillingSystem {
     if (invoice.amountPaidMinor >= invoice.totalMinor) invoice.status = "paid";
     this.cashCollected += amount;
     this.post(this.now, `payment ${payment.id}`, "cash", "receivable", amount, invoice.currency);
-    if (this.subscription) this.subscription.amountPaidForPeriodMinor += amount;
+    if (this.subscription) {
+      this.subscription.amountPaidForPeriodMinor += amount;
+      if (invoice.status === "paid" && this.subscription.status === "past_due") this.subscription.status = "active";
+    }
+    if (invoice.kind === "credit_pack" && invoice.status === "paid" && this.customer && invoice.amountPaidMinor - amount < invoice.totalMinor) {
+      const grant = this.catalog.creditGrantMinor ?? 0;
+      this.customer.prepaidMinor += grant;
+      this.prepaidPurchased += grant;
+    }
     this.periodPaidBasis += amount;
+    if (invoice.status === "paid") invoice.pastDue = false;
     if (!seen) this.idempotency.set(key, { amountMinor: amount, invoiceId: invoice.id, paymentId: payment.id });
   }
 
@@ -645,20 +789,101 @@ export class LedgerBillingSystem implements BillingSystem {
       lines.push({ description: `reaffirm day ${i + 1}`, amountMinor: dayAmount, kind: "plan" });
     }
     const priced = this.priceInCustomerCurrency(total, lines);
+    const taxed = this.withTax(priced.total, priced.lines, total, 0);
     this.reaffirmCharges += priced.total;
     const invoice = this.pushInvoice({
       kind: "reaffirm",
       periodStart: this.now,
       periodEnd: this.subscription.periodEnd,
-      lines: priced.lines,
+      lines: taxed.lines,
       subtotalMinor: total,
       discountMinor: 0,
-      totalMinor: priced.total,
+      taxMinor: taxed.taxMinor,
+      taxRateBps: taxed.taxRateBps,
+      totalMinor: taxed.total,
       coupons: [],
       usageUnits: 0,
+      billableUnits: 0,
+      pastDue: false,
+      prepaidAppliedMinor: 0,
     });
     this.applyCustomerCredit(invoice);
+    this.applyPrepaid(invoice);
   }
+
+  private buyCredits(event: BillingEvent): void {
+    if (!this.customer) return;
+    const price = this.catalog.creditPackMinor ?? 0;
+    const grant = this.catalog.creditGrantMinor ?? 0;
+    if (price <= 0 || grant <= 0) return;
+    const invoice = this.pushInvoice({
+      kind: "credit_pack",
+      periodStart: this.now,
+      periodEnd: this.now,
+      lines: [{ description: "credit pack", amountMinor: price, kind: "plan" }],
+      subtotalMinor: price,
+      discountMinor: 0,
+      taxMinor: 0,
+      taxRateBps: 0,
+      totalMinor: price,
+      coupons: [],
+      usageUnits: 0,
+      billableUnits: 0,
+      pastDue: false,
+      prepaidAppliedMinor: 0,
+    });
+    this.collectPayment({ type: "pay", at: event.at, invoiceId: invoice.id, idempotencyKey: event.idempotencyKey ?? `pack_${invoice.id}` }, "pay");
+    void grant;
+  }
+
+  private failPayment(): void {
+    if (!this.subscription || !this.customer) return;
+    const invoice = this.openInvoice();
+    if (!invoice) return;
+    invoice.pastDue = true;
+    this.subscription.status = "past_due";
+    this.subscription.graceUntil = this.now + Math.max(1, this.catalog.dunningGraceDays ?? 3) * 86400000;
+    this.subscription.dunningAttempts += 1;
+  }
+
+  private retryPayment(event: BillingEvent): void {
+    if (!this.customer) return;
+    const paid = [...this.invoices].reverse().find((inv) => inv.totalMinor > 0 && inv.amountPaidMinor >= inv.totalMinor);
+    if (paid && (this.rules().dunningRetry === "charge_again" || this.mutation === "retry_after_paid")) {
+      this.collectPayment({ ...event, invoiceId: paid.id, amountMinor: event.amountMinor ?? paid.totalMinor }, "pay", true);
+      return;
+    }
+    this.collectPayment(event, "pay");
+  }
+
+  private concurrent(event: BillingEvent): void {
+    const nested = event.events ?? [];
+    const race = this.rules().concurrentPay === "race_full" || this.mutation === "concurrent_race";
+    if (!race) {
+      for (const item of nested) this.apply({ ...item, at: event.at });
+      return;
+    }
+    const invoice = this.openInvoice();
+    this.raceDue = invoice ? Math.max(0, invoice.totalMinor - invoice.amountPaidMinor) : 0;
+    try {
+      for (const item of nested) {
+        if (item.type === "pay" || item.type === "webhook_payment") {
+          this.collectPayment(
+            { ...item, at: event.at, invoiceId: item.invoiceId ?? invoice?.id, amountMinor: item.amountMinor ?? this.raceDue ?? undefined },
+            item.type === "pay" ? "pay" : "webhook",
+            true,
+          );
+        } else this.apply({ ...item, at: event.at });
+      }
+    } finally {
+      this.raceDue = null;
+    }
+  }
+}
+
+export function billableUnits(units: number, included: number, mode: BillingRules["meterIncluded"]): number {
+  if (mode === "bill_all") return Math.max(0, units);
+  return Math.max(0, units - Math.max(0, included));
 }
 
 export function usageCharge(units: number, tiers: UsageTier[], bound: BillingRules["tierBound"]): number {
@@ -699,8 +924,8 @@ export function usageLines(units: number, tiers: UsageTier[], bound: BillingRule
   return lines;
 }
 
-export function createSystem(catalog: BillingCatalog): BillingSystem {
-  return new LedgerBillingSystem(catalog);
+export function createSystem(catalog: BillingCatalog, mutation?: MutationId): BillingSystem {
+  return new LedgerBillingSystem(catalog, mutation);
 }
 
 function isSafeTimeZone(tz: string): boolean {

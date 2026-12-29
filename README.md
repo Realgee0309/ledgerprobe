@@ -6,7 +6,7 @@ The hosted app runs the same engine as the CLI. It interprets sample ledgers, up
 
 ## What it does
 
-- Generates seeded customer journeys: signup, subscribe, upgrade, downgrade, coupons, credits, usage, partial refunds, duplicate payment webhooks, month-end, leap day, and timezone boundaries.
+- Generates seeded customer journeys: signup, subscribe, upgrade, downgrade, coupons, credits, usage, partial refunds, duplicate payment webhooks, month-end, leap day, timezone boundaries, tax, prepaid credit packs, dunning retries, and concurrent payments.
 - Mixes ordinary customer behavior with a configurable rate of adversarial payment events.
 - Checks invariants after every event, including ledger balance, journal replay, refund caps, payment idempotency, usage tiers, proration bounds, and no-op period splits.
 - Uses coverage-guided search. Constructed schedules pin month-end, leap-day, upgrade, coupon, refund, webhook, and usage edges. Sequences that reach a new ledger state enter a corpus and are mutated. `--strategy random` keeps the older generator for comparison.
@@ -37,7 +37,10 @@ npx tsx src/cli/index.ts run --adapter ./examples/adapter.mjs
 npx tsx src/cli/index.ts run --adapter ./examples/subscription-engine-adapter.mjs --invariants ./examples/invariants/renewal-period.json --budget 36
 npx tsx examples/http-billing-server.mjs
 npx tsx src/cli/index.ts run --http http://127.0.0.1:8791 --budget 24
+npx tsx src/cli/index.ts run --stdio "python3 examples/stdio-ledger.py" --budget 8
 npx tsx src/cli/index.ts benchmark --system northstar
+npx tsx src/cli/index.ts benchmark --held-out
+npx tsx src/cli/index.ts replay-history --system taxharbor --file ./examples/history/anonymized-events.json
 npx tsx src/cli/index.ts run --system northstar --junit report.xml --sarif report.sarif
 npx tsx src/cli/index.ts compare --a clearwater --b northstar
 ```
@@ -60,6 +63,9 @@ Every built-in ledger is synthetic sample data.
 | `meterline` | Sample usage ledger with an exclusive tier ceiling and usage that is not reset at renewal. |
 | `hookledger` | Sample payment ledger that applies a repeated webhook again. |
 | `globrate` | Sample multi-currency ledger with per-line FX rounding, a double leap-day renewal, and a reaffirmation that rebills the period. |
+| `taxharbor` | Sample tax ledger that taxes the pre-discount price and ignores tax exemption. |
+| `creditwell` | Sample credit and meter ledger that bills included units and does not burn prepaid credits. |
+| `dunnhold` | Sample dunning ledger that retries a paid invoice and lets concurrent payments both collect the amount due. |
 
 ## Specification
 
@@ -79,6 +85,9 @@ Upload a JSON document with plans, coupons, usage tiers, `intended` rules, and `
 - Custom invariants are predicates over a snapshot. They cannot run code.
 - The subscription-engine adapter judges that library through a journal this project writes. It does not cover coupons, usage tiers, or tax, because the library does not implement them.
 - Guided search is faster than random search on the seeded sample bugs in `ledgerprobe benchmark`. That comparison is not a claim about every billing system.
+- `benchmark --held-out` mutates the reference ledger without changing its catalog rules, so guided search cannot see a rule diff. The result is a measurement, not a proof that guided search wins on every bug.
+- The FOSSBilling and Stripe adapters run only in the CLI, against a local install or a Stripe test key. The hosted app does not call them.
+- Historical replay accepts event JSON, strips identifying fields, and runs the sample ledger. It does not import a production database.
 - A published database is required for history to survive a restart. Local development uses PGlite.
 
 ## Ideas taken from other work

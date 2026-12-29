@@ -29,7 +29,8 @@ export function generateSequence(ctx: GenerateContext): BillingEvent[] {
   const currency: Currency =
     catalog.fxToCustomer !== "1" ? (rng.chance(0.7) ? "EUR" : "USD") : catalog.settlementCurrency;
 
-  events.push({ type: "signup", at: start, timezone, currency });
+  const taxExempt = ctx.constraints.includes("tax_exempt") || rng.chance(0.08);
+  events.push({ type: "signup", at: start, timezone, currency, taxExempt, taxRegion: "US" });
 
   const planId = ctx.constraints.includes("leap_day")
     ? "annual"
@@ -60,7 +61,8 @@ export function generateSequence(ctx: GenerateContext): BillingEvent[] {
   ]);
   if (ctx.constraints.includes("mid_cycle_upgrade") || ctx.constraints.includes("full_discount_upgrade")) archetype = "upgrader";
   if (ctx.constraints.includes("usage_boundary")) archetype = "usage";
-  if (ctx.constraints.includes("stacked_coupons")) archetype = "coupon";
+  if (ctx.constraints.includes("stacked_coupons") || ctx.constraints.includes("tax_discount")) archetype = "coupon";
+  if (ctx.constraints.includes("included_usage") || ctx.constraints.includes("credit_burn")) archetype = "usage";
 
   let subscribedPlan = plan.id;
   let paidOnce = false;
@@ -79,6 +81,9 @@ export function generateSequence(ctx: GenerateContext): BillingEvent[] {
       { item: "reaffirm", weight: weight(ctx, "noop_split", 0.8) },
       { item: "cancel", weight: archetype === "churn" ? 1.5 : 0.3 },
       { item: "month_end_jump", weight: weight(ctx, "month_end", 0.8) },
+      { item: "buy_credits", weight: weight(ctx, "credit_burn", 0.7) },
+      { item: "dunning", weight: weight(ctx, "dunning_retry", 0.6) },
+      { item: "concurrent", weight: weight(ctx, "concurrent_pay", 0.5) },
     ]);
 
     if (roll === "advance_days") {
@@ -145,6 +150,23 @@ export function generateSequence(ctx: GenerateContext): BillingEvent[] {
       events.push({ type: "cancel", at: t });
       t += 35 * DAY_MS;
       events.push({ type: "advance", at: t });
+    } else if (roll === "buy_credits") {
+      events.push({ type: "buy_credits", at: t, idempotencyKey: `pack_${events.length}` });
+    } else if (roll === "dunning") {
+      events.push({ type: "fail_payment", at: t });
+      events.push({ type: "pay", at: t, idempotencyKey: `dun_pay_${events.length}` });
+      events.push({ type: "retry_payment", at: t, idempotencyKey: `dun_retry_${events.length}` });
+      paidOnce = true;
+    } else if (roll === "concurrent") {
+      events.push({
+        type: "concurrent",
+        at: t,
+        events: [
+          { type: "pay", at: t, idempotencyKey: `race_a_${events.length}` },
+          { type: "pay", at: t, idempotencyKey: `race_b_${events.length}` },
+        ],
+      });
+      paidOnce = true;
     }
   }
 
@@ -219,6 +241,12 @@ export function coverageOf(sequence: BillingEvent[]): string[] {
   const sub = sequence.find((e) => e.type === "subscribe");
   if (sub && sub.planId === "annual") hit.push("leap_day");
   if (sequence.some((e) => (e.couponCodes ?? []).includes("FREE"))) hit.push("full_discount_upgrade");
+  if (sequence.some((e) => e.type === "buy_credits")) hit.push("credit_burn");
+  if (sequence.some((e) => e.type === "retry_payment" || e.type === "fail_payment")) hit.push("dunning_retry");
+  if (sequence.some((e) => e.type === "concurrent")) hit.push("concurrent_pay");
+  if (sequence.some((e) => e.taxExempt)) hit.push("tax_exempt");
+  if (sequence.some((e) => (e.couponCodes?.length ?? 0) > 0 || e.type === "apply_coupon")) hit.push("tax_discount");
+  if (sequence.some((e) => e.type === "record_usage" && (e.quantity ?? 0) >= 100)) hit.push("included_usage");
   return hit;
 }
 

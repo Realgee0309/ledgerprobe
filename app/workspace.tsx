@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { readableDetail } from "../src/engine/explain";
 import { CONSTRAINTS, type Finding, type SearchResult } from "../src/engine/types";
 
-type View = "search" | "compare" | "spec" | "history" | "cli";
+type View = "search" | "compare" | "spec" | "history" | "replay" | "heldout" | "cli";
 
 interface SystemRow {
   id: string;
@@ -138,6 +139,26 @@ export function Workspace() {
   const [diffB, setDiffB] = useState("");
   const [diffRows, setDiffRows] = useState<DiffRow[] | null>(null);
   const [help, setHelp] = useState(false);
+  const [waterfall, setWaterfall] = useState<Array<{ id: string; kind: string; subtotalMinor: number; discountMinor: number; taxMinor: number; prepaidAppliedMinor: number; dueMinor: number }> | null>(null);
+  const [historyText, setHistoryText] = useState(`[
+  { "type": "signup", "at": 1705320000000, "timezone": "UTC", "currency": "USD", "email": "person@example.com", "name": "Sample Person" },
+  { "type": "subscribe", "at": 1705320000000, "planId": "starter", "couponCodes": ["HALF"] },
+  { "type": "pay", "at": 1705320000000, "idempotencyKey": "hist_pay" }
+]`);
+  const [replaySystem, setReplaySystem] = useState("taxharbor");
+  const [historyReport, setHistoryView] = useState<{
+    removedFields: string[];
+    clean: boolean;
+    violations: Array<{ invariant: string; detail: string; impactMinor: number; currency: string }>;
+  } | null>(null);
+  const [heldOut, setHeldOut] = useState<{
+    guidedWins: number;
+    randomWins: number;
+    ties: number;
+    budget: number;
+    cases: Array<{ mutant: string; invariant: string; guidedMedian: number | null; randomMedian: number | null }>;
+    note: string;
+  } | null>(null);
 
   useEffect(() => {
     fetch("/api/systems")
@@ -197,6 +218,19 @@ export function Workspace() {
           setStatusKind("error");
         }
       });
+    fetch("/api/waterfall", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error ?? "Waterfall failed.");
+        if (!cancelled) setWaterfall(data.report.invoices);
+      })
+      .catch(() => {
+        if (!cancelled) setWaterfall(null);
+      });
     fetch("/api/differential", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -216,6 +250,48 @@ export function Workspace() {
   }, [finding, runSpec]);
 
   const selectedSystem = useMemo(() => systems.find((s) => s.id === systemId), [systems, systemId]);
+
+  async function replayHistory() {
+    setBusy(true);
+    try {
+      const res = await fetch("/api/history", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ systemId: replaySystem, history: JSON.parse(historyText) }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "History replay failed.");
+      setHistoryView(data.report);
+      setStatus(data.report.clean ? "Historical replay found no invariant failure." : "Historical replay found an invariant failure.");
+      setStatusKind("ok");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "History replay failed.");
+      setStatusKind("error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runHeldOut() {
+    setBusy(true);
+    try {
+      const res = await fetch("/api/heldout", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ budget: 24 }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Held-out benchmark failed.");
+      setHeldOut(data.report);
+      setStatus("Held-out benchmark finished.");
+      setStatusKind("ok");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Held-out benchmark failed.");
+      setStatusKind("error");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function refreshHistory() {
     const res = await fetch("/api/runs");
@@ -398,9 +474,9 @@ export function Workspace() {
           <p>Reconciliation search for billing ledgers</p>
         </div>
         <nav className="nav" aria-label="Views">
-          {(["search", "compare", "spec", "history", "cli"] as View[]).map((item) => (
+          {(["search", "compare", "replay", "heldout", "spec", "history", "cli"] as View[]).map((item) => (
             <button key={item} aria-current={view === item ? "page" : undefined} onClick={() => setView(item)}>
-              {item === "search" ? "Search" : item === "compare" ? "Compare" : item === "spec" ? "Specification" : item === "history" ? "History" : "CLI"}
+              {item === "search" ? "Search" : item === "compare" ? "Compare" : item === "replay" ? "Replay" : item === "heldout" ? "Held-out" : item === "spec" ? "Specification" : item === "history" ? "History" : "CLI"}
             </button>
           ))}
         </nav>
@@ -436,7 +512,7 @@ export function Workspace() {
         </aside>
 
         <main className="main">
-          {(view === "search" || statusKind === "error") && (
+          {(view === "search" || view === "replay" || view === "heldout" || statusKind === "error") && (
             <p className={`status ${statusKind === "error" ? "error" : statusKind === "ok" ? "ok" : ""}`} role="status">
               {busy ? "Working. " : ""}{status}
             </p>
@@ -574,6 +650,52 @@ export function Workspace() {
                       </div>
                     </>
                   )}
+                  <h2>Invoice waterfall</h2>
+                  {!waterfall && <div className="loading">Building the invoice waterfall…</div>}
+                  {waterfall && (
+                    <>
+                      <div className="table-wrap waterfall-table">
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>Invoice</th>
+                              <th>Kind</th>
+                              <th className="num">List</th>
+                              <th className="num">Discount</th>
+                              <th className="num">Tax</th>
+                              <th className="num">Prepaid</th>
+                              <th className="num">Due</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {waterfall.map((invoice) => (
+                              <tr key={invoice.id}>
+                                <td>{invoice.id}</td>
+                                <td>{invoice.kind}</td>
+                                <td className="num">{money(invoice.subtotalMinor, finding.currency)}</td>
+                                <td className="num">{money(invoice.discountMinor, finding.currency)}</td>
+                                <td className="num">{money(invoice.taxMinor, finding.currency)}</td>
+                                <td className="num">{money(invoice.prepaidAppliedMinor, finding.currency)}</td>
+                                <td className="num">{money(invoice.dueMinor, finding.currency)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <div className="steps waterfall-steps">
+                        {waterfall.map((invoice) => (
+                          <article className="step" key={invoice.id}>
+                            <strong className="label">{invoice.id} · {invoice.kind}</strong>
+                            <span className="num">list {money(invoice.subtotalMinor, finding.currency)}</span>
+                            <span className="num">discount {money(invoice.discountMinor, finding.currency)}</span>
+                            <span className="num">tax {money(invoice.taxMinor, finding.currency)}</span>
+                            <span className="num">prepaid {money(invoice.prepaidAppliedMinor, finding.currency)}</span>
+                            <span className="num">due {money(invoice.dueMinor, finding.currency)}</span>
+                          </article>
+                        ))}
+                      </div>
+                    </>
+                  )}
                   <h2>Against the intended rules</h2>
                   {!differential && <div className="loading">Replaying the same sequence on the intended rules…</div>}
                   {differential && (
@@ -638,6 +760,76 @@ export function Workspace() {
               <p className="explain">The same seeded journeys run against both sample ledgers. Cash collected is compared, and each ledger is searched for invariants the other does not fail.</p>
               {!compareText && <div className="empty">No comparison yet. Pick two sample ledgers and run the comparison.</div>}
               {compareText && <CompareTable raw={compareText} />}
+            </>
+          )}
+
+          {view === "replay" && (
+            <>
+              <p className="explain">Paste historical events. Identifying fields such as email are removed before the selected sample ledger replays them. The hosted app does not call an external billing system.</p>
+              <label className="field">Sample ledger
+                <select value={replaySystem} onChange={(e) => setReplaySystem(e.target.value)}>
+                  {systems.map((system) => <option key={system.id} value={system.id}>{system.name}</option>)}
+                </select>
+              </label>
+              <textarea className="spec" value={historyText} onChange={(e) => setHistoryText(e.target.value)} spellCheck={false} />
+              <div className="actions">
+                <button className="primary" onClick={() => void replayHistory()} disabled={busy}>Replay history</button>
+              </div>
+              {!historyReport && <div className="empty">No historical replay yet.</div>}
+              {historyReport && (
+                <>
+                  <p className="explain">Removed fields: {historyReport.removedFields.join(", ") || "none"}. {historyReport.clean ? "No invariant failed." : "An invariant failed."}</p>
+                  {historyReport.violations.map((violation) => (
+                    <p className="explain" key={violation.invariant}>{violation.invariant}: {readableDetail(violation.detail, violation.currency as "USD" | "EUR" | "JPY")} Impact {money(violation.impactMinor, violation.currency)}.</p>
+                  ))}
+                </>
+              )}
+            </>
+          )}
+
+          {view === "heldout" && (
+            <>
+              <p className="explain">Held-out mutants change the reference ledger without changing its catalog rules. Guided search is not told which mutant is running. This compares sequences until the invariant appears.</p>
+              <div className="actions">
+                <button className="primary" onClick={() => void runHeldOut()} disabled={busy}>Run held-out benchmark</button>
+              </div>
+              {!heldOut && <div className="empty">No held-out benchmark yet.</div>}
+              {heldOut && (
+                <>
+                  <p className="explain heldout-summary">Budget {heldOut.budget}. Guided faster on {heldOut.guidedWins}, random faster on {heldOut.randomWins}, ties {heldOut.ties}. A miss means that strategy did not find the invariant on at least half the seeds inside the budget.</p>
+                  <div className="table-wrap heldout-table">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Mutant</th>
+                          <th>Invariant</th>
+                          <th className="num">Guided median</th>
+                          <th className="num">Random median</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {heldOut.cases.map((item) => (
+                          <tr key={item.mutant}>
+                            <td>{item.mutant}</td>
+                            <td>{item.invariant}</td>
+                            <td className="num">{item.guidedMedian ?? "miss"}</td>
+                            <td className="num">{item.randomMedian ?? "miss"}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="steps heldout-steps">
+                    {heldOut.cases.map((item) => (
+                      <article className="step" key={item.mutant}>
+                        <strong className="label">{item.mutant}</strong>
+                        <span>{item.invariant}</span>
+                        <span className="num">guided {item.guidedMedian ?? "miss"} · random {item.randomMedian ?? "miss"}</span>
+                      </article>
+                    ))}
+                  </div>
+                </>
+              )}
             </>
           )}
 
@@ -768,7 +960,11 @@ export function Workspace() {
 npx tsx src/cli/index.ts benchmark --system northstar
 npx tsx src/cli/index.ts run --adapter ./examples/subscription-engine-adapter.mjs --invariants ./examples/invariants/renewal-period.json
 npx tsx examples/http-billing-server.mjs
-npx tsx src/cli/index.ts run --http http://127.0.0.1:8791 --budget 24`}</pre>
+npx tsx src/cli/index.ts run --http http://127.0.0.1:8791 --budget 24
+npx tsx src/cli/index.ts run --stdio "python3 examples/stdio-ledger.py" --budget 8
+npx tsx src/cli/index.ts benchmark --held-out
+FOSSBILLING_API_KEY=... npx tsx src/cli/index.ts run --adapter ./examples/fossbilling-adapter.mjs --budget 8
+STRIPE_SECRET_KEY=sk_test_... npx tsx src/cli/index.ts run --adapter ./examples/stripe-test-adapter.mjs --budget 4`}</pre>
               <p>Exit code 1 means at least one invariant failed. The adapter contract is in docs/adapter.md.</p>
             </div>
           )}

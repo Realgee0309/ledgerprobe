@@ -1,0 +1,5 @@
+[
+  { "type": "signup", "at": 1707912000000, "timezone": "UTC", "currency": "USD", "email": "person@example.com", "name": "Sample Person" },
+  { "type": "subscribe", "at": 1707912000000, "planId": "starter", "couponCodes": ["HALF"] },
+  { "type": "pay", "at": 1707912000000, "idempotencyKey": "hist_1" }
+]

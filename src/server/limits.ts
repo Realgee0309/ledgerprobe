@@ -9,12 +9,12 @@ export const WEB_LIMITS = {
 };
 
 export function rejectRemoteFields(body: Record<string, unknown>): string | null {
-  const banned = ["url", "endpoint", "webhook", "adapter", "command", "fetch", "href", "callback", "http"];
+  const banned = ["url", "endpoint", "webhook", "adapter", "command", "fetch", "href", "callback", "http", "stdio", "stripe", "fossbilling", "spawn", "shell"];
   for (const key of banned) {
     if (key in body) return `Field ${key} is not accepted. The hosted app does not call external systems or load adapters.`;
   }
   const encoded = JSON.stringify(body);
-  if (/"\s*(url|endpoint|webhook|adapter|command|fetch|href|callback|http)\s*"\s*:/.test(encoded)) {
+  if (/"\s*(url|endpoint|webhook|adapter|command|fetch|href|callback|http|stdio|stripe|fossbilling|spawn|shell)\s*"\s*:/.test(encoded)) {
     return "The hosted app does not call external systems or load adapters.";
   }
   return null;

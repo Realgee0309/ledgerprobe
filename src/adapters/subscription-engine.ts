@@ -50,6 +50,11 @@ export function subscriptionEngineCatalog(): BillingCatalog {
     })),
     coupons: [],
     usageTiers: [],
+    taxRateBps: 0,
+    includedUnits: 0,
+    creditPackMinor: 0,
+    creditGrantMinor: 0,
+    dunningGraceDays: 3,
     rules,
     intended: rules,
   };
@@ -141,7 +146,7 @@ class SubscriptionEngineSystem implements BillingSystem {
       now: this.now,
       catalogId: this.catalog.id,
       customer: this.signedUp
-        ? { id: "cus_local", timezone: this.timezone, currency: this.currency, creditMinor: this.creditMinor }
+        ? { id: "cus_local", timezone: this.timezone, currency: this.currency, creditMinor: this.creditMinor, prepaidMinor: 0, taxExempt: false, taxRegion: "US" }
         : null,
       subscription: this.sub
         ? {
@@ -156,6 +161,8 @@ class SubscriptionEngineSystem implements BillingSystem {
             interval: plan?.interval === "year" ? "year" : "month",
             listPriceMinor: plan?.amountMinor ?? 0,
             amountPaidForPeriodMinor: 0,
+            graceUntil: 0,
+            dunningAttempts: 0,
           }
         : null,
       invoices: structuredClone(this.invoices),
@@ -168,6 +175,9 @@ class SubscriptionEngineSystem implements BillingSystem {
       lastPlanChange: null,
       reaffirmChargesMinor: 0,
       renewalCountThisBoundary: 1,
+      prepaidPurchasedMinor: 0,
+      prepaidBurnedMinor: 0,
+      taxPostedMinor: 0,
       notes: ["Adapter snapshot for subscription-engine. Sample clocks are not used."],
     };
   }
@@ -243,11 +253,16 @@ class SubscriptionEngineSystem implements BillingSystem {
       lines,
       subtotalMinor: lines.reduce((sum, line) => sum + line.amountMinor, 0),
       discountMinor: 0,
+      taxMinor: 0,
+      taxRateBps: 0,
       totalMinor,
       amountPaidMinor: 0,
       amountRefundedMinor: 0,
+      prepaidAppliedMinor: 0,
       coupons: [],
       usageUnits: 0,
+      billableUnits: 0,
+      pastDue: false,
       createdAt: this.now,
     };
     this.invoices.push(invoice);

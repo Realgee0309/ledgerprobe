@@ -18,6 +18,9 @@ import type { BillingCatalog, BillingSystem, Finding, SearchStrategy } from "../
 import { CONSTRAINTS } from "../engine/types";
 import { createHttpSystem } from "./http-adapter";
 import { closeHttpWorker } from "./sync-http";
+import { closeStdioWorker, createStdioSystem } from "./stdio-adapter";
+import { runHeldOutBenchmark } from "../engine/heldout";
+import { replayHistory, HistoryError } from "../engine/history";
 
 function usage(): string {
   return `LedgerProbe — search billing sequences for money-losing invariant failures
@@ -28,7 +31,10 @@ Usage:
   ledgerprobe run --spec <file.json> [--seed 1] [--budget 240] [--json]
   ledgerprobe run --adapter <file.mjs> [--invariants file.json] [--seed 1] [--budget 240] [--json]
   ledgerprobe run --http <url> [--invariants file.json] [--seed 1] [--budget 40] [--json]
+  ledgerprobe run --stdio <command> [--seed 1] [--budget 24] [--json]
   ledgerprobe benchmark --system <id> [--seed 11] [--budget 48] [--json]
+  ledgerprobe benchmark --held-out [--seed 11] [--budget 36] [--json]
+  ledgerprobe replay-history --system <id> --file events.json [--json]
   ledgerprobe compare --a <id|spec.json> --b <id|spec.json> [--seed 7] [--json]
   ledgerprobe replay --finding <finding.json>
   ledgerprobe expose --finding <finding.json> [--customers 10000] [--trials 80]
@@ -120,9 +126,14 @@ async function main(): Promise<number> {
     let factory: (() => BillingSystem) | undefined;
     const adapter = arg("--adapter");
     const http = arg("--http");
+    const stdio = arg("--stdio");
     const spec = arg("--spec");
     const system = arg("--system");
-    if (http) {
+    if (stdio) {
+      const remote = createStdioSystem(stdio);
+      catalog = remote.catalog;
+      factory = () => createStdioSystem(stdio);
+    } else if (http) {
       const remote = createHttpSystem(http);
       catalog = remote.catalog;
       factory = () => createHttpSystem(http);
@@ -140,7 +151,7 @@ async function main(): Promise<number> {
       }
       catalog = found;
     } else {
-      console.error("run requires --system, --spec, --adapter, or --http");
+      console.error("run requires --system, --spec, --adapter, --http, or --stdio");
       return 2;
     }
 
@@ -168,6 +179,23 @@ async function main(): Promise<number> {
     const sarif = arg("--sarif");
     if (sarif) await writeFile(sarif, toSarif(result));
     return result.clean ? 0 : 1;
+  }
+
+  if (cmd === "benchmark" && has("--held-out")) {
+    const report = runHeldOutBenchmark({
+      seed: Number(arg("--seed") ?? "11"),
+      budget: Number(arg("--budget") ?? "36"),
+    });
+    if (has("--json")) console.log(JSON.stringify(report, null, 2));
+    else {
+      console.log(`held-out mutants: guided versus random, seed ${report.seed}, budget ${report.budget}`);
+      for (const item of report.cases) {
+        console.log(`${item.mutant}\t${item.invariant}\tguided median ${item.guidedMedian ?? "miss"}\trandom median ${item.randomMedian ?? "miss"}`);
+      }
+      console.log(`guided faster ${report.guidedWins}, random faster ${report.randomWins}, ties ${report.ties}`);
+      console.log(report.note);
+    }
+    return 0;
   }
 
   if (cmd === "benchmark") {
@@ -213,6 +241,28 @@ async function main(): Promise<number> {
       console.log(`only ${report.systemB}: ${report.onlyB.join(", ") || "none"}`);
     }
     return report.differing > 0 || report.onlyA.length > 0 || report.onlyB.length > 0 ? 1 : 0;
+  }
+
+  if (cmd === "replay-history") {
+    const file = arg("--file");
+    const system = arg("--system") ?? "clearwater";
+    if (!file) {
+      console.error("replay-history requires --file");
+      return 2;
+    }
+    const catalog = getSample(system);
+    if (!catalog) {
+      console.error(`Unknown system ${system}`);
+      return 2;
+    }
+    const report = replayHistory(catalog, JSON.parse(await readFile(file, "utf8")));
+    if (has("--json")) console.log(JSON.stringify(report, null, 2));
+    else {
+      console.log(`anonymized ${report.anonymized.length} events; removed ${report.removedFields.join(", ") || "no identifying fields"}`);
+      if (report.clean) console.log("No invariant failed.");
+      for (const violation of report.violations) console.log(`${violation.invariant}: ${violation.detail}`);
+    }
+    return report.clean ? 0 : 1;
   }
 
   if (cmd === "replay") {
@@ -277,11 +327,13 @@ async function main(): Promise<number> {
 main().then(
   (code) => {
     closeHttpWorker();
+    closeStdioWorker();
     process.exit(code);
   },
   (error: unknown) => {
     closeHttpWorker();
-    const message = error instanceof SpecError || error instanceof InvariantError || error instanceof Error ? error.message : String(error);
+    closeStdioWorker();
+    const message = error instanceof SpecError || error instanceof InvariantError || error instanceof HistoryError || error instanceof Error ? error.message : String(error);
     console.error(message);
     process.exit(2);
   },

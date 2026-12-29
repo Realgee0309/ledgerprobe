@@ -1,0 +1,35 @@
+name: LedgerProbe
+description: Search a sample billing ledger and write SARIF and JUnit reports.
+inputs:
+  system:
+    description: Sample ledger id
+    required: false
+    default: northstar
+  seed:
+    description: Search seed
+    required: false
+    default: "11"
+  budget:
+    description: Sequence budget
+    required: false
+    default: "80"
+  strategy:
+    description: guided or random
+    required: false
+    default: guided
+runs:
+  using: composite
+  steps:
+    - name: Run LedgerProbe
+      shell: bash
+      run: |
+        set +e
+        npx tsx src/cli/index.ts run --system "${{ inputs.system }}" --seed "${{ inputs.seed }}" --budget "${{ inputs.budget }}" --strategy "${{ inputs.strategy }}" --junit ledgerprobe-junit.xml --sarif ledgerprobe.sarif
+        code=$?
+        set -e
+        if [ "$code" -gt 1 ]; then exit "$code"; fi
+    - name: Keep reports
+      shell: bash
+      run: |
+        test -f ledgerprobe.sarif
+        test -f ledgerprobe-junit.xml

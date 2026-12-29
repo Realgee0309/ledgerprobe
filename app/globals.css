@@ -164,6 +164,8 @@ kbd { font-family: var(--mono); border: 1px solid var(--rule-strong); padding: 0
 .delta-neg { color: var(--hold); }
 
 .steps { display: none; }
+.waterfall-steps, .heldout-steps { display: none; }
+.heldout-summary { margin-top: 12px; }
 
 @media (max-width: 860px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
@@ -179,7 +181,8 @@ kbd { font-family: var(--mono); border: 1px solid var(--rule-strong); padding: 0
   .system span:not(.sample-tag) { display: none; }
   .top { flex-direction: column; align-items: stretch; }
   .nav button { flex: 1 1 auto; }
-  .timeline-table { display: none; }
+  .timeline-table, .waterfall-table, .heldout-table { display: none; }
+  .waterfall-steps, .heldout-steps { display: grid; gap: 8px; }
   .findings th:nth-child(2),
   .findings td:nth-child(2),
   .findings th:nth-child(5),
@@ -188,7 +191,8 @@ kbd { font-family: var(--mono); border: 1px solid var(--rule-strong); padding: 0
   .diff-steps { display: grid; }
   .fail { overflow-wrap: anywhere; }
   th, td { padding: 5px 4px; }
-  .num { font-size: 11px; }
+  .num { font-size: 12px; }
+  .heldout-steps .num, .waterfall-steps .num { font-size: 13px; }
   .steps { display: grid; gap: 8px; }
   .step {
     border-top: 1px solid var(--rule);

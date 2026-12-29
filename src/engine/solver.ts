@@ -141,6 +141,75 @@ export function solverSchedules(catalog: BillingCatalog, constraints: string[]):
     ];
   });
 
+  take("tax_discount", () => {
+    const t = zonedTimeToUtc(2024, 2, 14, 12, 0, 0, "UTC");
+    return [
+      { type: "signup", at: t, timezone: "UTC", currency: catalog.settlementCurrency, taxRegion: "US" },
+      { type: "subscribe", at: t, planId: starter, couponCodes: ["HALF"] },
+      { type: "pay", at: t, idempotencyKey: "solve_tax" },
+    ];
+  });
+
+  take("tax_exempt", () => {
+    const t = zonedTimeToUtc(2024, 2, 15, 12, 0, 0, "UTC");
+    return [
+      { type: "signup", at: t, timezone: "UTC", currency: catalog.settlementCurrency, taxExempt: true, taxRegion: "US" },
+      { type: "subscribe", at: t, planId: starter },
+      { type: "pay", at: t, idempotencyKey: "solve_exempt" },
+    ];
+  });
+
+  take("included_usage", () => {
+    const t = zonedTimeToUtc(2024, 2, 16, 12, 0, 0, "UTC");
+    return [
+      { type: "signup", at: t, timezone: "UTC", currency: catalog.settlementCurrency },
+      { type: "subscribe", at: t, planId: starter },
+      { type: "record_usage", at: t, quantity: 100 },
+      { type: "advance", at: t + 32 * DAY_MS },
+      { type: "pay", at: t + 32 * DAY_MS, idempotencyKey: "solve_included" },
+    ];
+  });
+
+  take("credit_burn", () => {
+    const t = zonedTimeToUtc(2024, 2, 17, 12, 0, 0, "UTC");
+    return [
+      { type: "signup", at: t, timezone: "UTC", currency: catalog.settlementCurrency },
+      { type: "subscribe", at: t, planId: starter },
+      { type: "pay", at: t, idempotencyKey: "solve_credit_plan" },
+      { type: "buy_credits", at: t, idempotencyKey: "solve_pack" },
+      { type: "record_usage", at: t, quantity: 180 },
+      { type: "advance", at: t + 32 * DAY_MS },
+      { type: "pay", at: t + 32 * DAY_MS, idempotencyKey: "solve_credit_usage" },
+    ];
+  });
+
+  take("dunning_retry", () => {
+    const t = zonedTimeToUtc(2024, 2, 18, 12, 0, 0, "UTC");
+    return [
+      { type: "signup", at: t, timezone: "UTC", currency: catalog.settlementCurrency },
+      { type: "subscribe", at: t, planId: starter },
+      { type: "fail_payment", at: t },
+      { type: "pay", at: t, idempotencyKey: "solve_dun_pay" },
+      { type: "retry_payment", at: t, idempotencyKey: "solve_dun_retry" },
+    ];
+  });
+
+  take("concurrent_pay", () => {
+    const t = zonedTimeToUtc(2024, 2, 19, 12, 0, 0, "UTC");
+    return [
+      { type: "signup", at: t, timezone: "UTC", currency: catalog.settlementCurrency },
+      { type: "subscribe", at: t, planId: starter },
+      {
+        type: "concurrent",
+        at: t,
+        events: [
+          { type: "pay", at: t, idempotencyKey: "solve_race_a" },
+          { type: "pay", at: t, idempotencyKey: "solve_race_b" },
+        ],
+      },
+    ];
+  });
+
   const risk = divergentConstraints(catalog);
   schedules.sort((a, b) => rank(a.id, risk) - rank(b.id, risk));
   return schedules.map((item) => item.events);
@@ -164,6 +233,11 @@ function divergentConstraints(catalog: BillingCatalog): string[] {
   if (rules.monthEndAnchor !== intended.monthEndAnchor) risk.push("month_end");
   if (rules.tierBound !== intended.tierBound || rules.resetUsageEachPeriod !== intended.resetUsageEachPeriod) risk.push("usage_boundary");
   if (rules.leapDay !== intended.leapDay) risk.push("leap_day");
+  if (rules.taxBasis !== intended.taxBasis || rules.taxExemptHonored !== intended.taxExemptHonored) risk.push("tax_discount", "tax_exempt");
+  if (rules.meterIncluded !== intended.meterIncluded) risk.push("included_usage");
+  if (rules.creditBurn !== intended.creditBurn) risk.push("credit_burn");
+  if (rules.dunningRetry !== intended.dunningRetry) risk.push("dunning_retry");
+  if (rules.concurrentPay !== intended.concurrentPay) risk.push("concurrent_pay");
   return risk;
 }
 

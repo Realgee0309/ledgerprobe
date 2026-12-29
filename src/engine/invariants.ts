@@ -1,5 +1,6 @@
-import { usageCharge } from "./billing";
-import { convertMinor, mulDivRound, parseRate } from "./money";
+import { billableUnits, usageCharge } from "./billing";
+import { mulDivRound as taxRound } from "./money";
+import { convertMinor, formatMoney, mulDivRound, parseRate } from "./money";
 import { daysInMonth, zonedParts } from "./time";
 import type { BillingCatalog, Currency, Snapshot, Violation } from "./types";
 
@@ -18,6 +19,7 @@ function violation(
 export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEventIndex: number): Violation[] {
   const out: Violation[] = [];
   const currency = snap.customer?.currency ?? catalog.settlementCurrency;
+  const money = (amount: number) => formatMoney(amount, currency);
 
   const debitPositive = ["cash", "receivable", "refunds"];
   let signed = 0;
@@ -37,7 +39,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
     out.push(violation({
       invariant: "ledger_balanced",
       title: "Ledger does not balance",
-      detail: `Signed account balances sum to ${signed}, not zero. Debits and credits have diverged.`,
+      detail: `Signed account balances sum to ${money(signed)}, not zero. Debits and credits have diverged.`,
       direction: "books_unbalanced",
       impactMinor: Math.abs(signed),
     }, currency, atEventIndex));
@@ -49,7 +51,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
       out.push(violation({
         invariant: "journal_amount",
         title: "Journal amount is invalid",
-        detail: `${line.id} posted ${line.amountMinor}.`,
+        detail: `${line.id} posted ${money(line.amountMinor)}.`,
         direction: "books_unbalanced",
         impactMinor: Math.abs(line.amountMinor) || 0,
       }, currency, atEventIndex));
@@ -64,7 +66,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
       out.push(violation({
         invariant: "journal_replay",
         title: "Cached balance disagrees with the journal",
-        detail: `${account} is cached as ${cached} but the journal recomputes to ${journal}.`,
+        detail: `${account} is cached as ${money(cached)} but the journal recomputes to ${money(journal)}.`,
         direction: "books_unbalanced",
         impactMinor: Math.abs(cached - journal),
       }, currency, atEventIndex));
@@ -75,7 +77,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
     out.push(violation({
       invariant: "credit_non_negative",
       title: "Customer credit is negative",
-      detail: `Credit balance is ${snap.customer.creditMinor}.`,
+      detail: `Credit balance is ${money(snap.customer.creditMinor)}.`,
       direction: "customer_overcharged",
       impactMinor: -snap.customer.creditMinor,
     }, currency, atEventIndex));
@@ -86,7 +88,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
       out.push(violation({
         invariant: "discount_cap",
         title: "Discount exceeds the invoice subtotal",
-        detail: `Invoice ${invoice.id} discounted ${invoice.discountMinor} against a subtotal of ${invoice.subtotalMinor}.`,
+        detail: `Invoice ${invoice.id} discounted ${money(invoice.discountMinor)} against a subtotal of ${money(invoice.subtotalMinor)}.`,
         direction: "revenue_undercollected",
         impactMinor: invoice.discountMinor - invoice.subtotalMinor,
       }, currency, atEventIndex));
@@ -95,7 +97,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
       out.push(violation({
         invariant: "invoice_non_negative",
         title: "Invoice total is negative",
-        detail: `Invoice ${invoice.id} total is ${invoice.totalMinor}. A discount or credit created money.`,
+        detail: `Invoice ${invoice.id} total is ${money(invoice.totalMinor)}. A discount or credit created money.`,
         direction: "revenue_undercollected",
         impactMinor: -invoice.totalMinor,
       }, currency, atEventIndex));
@@ -108,7 +110,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
         out.push(violation({
           invariant: "invoice_lines_sum",
           title: "Invoice lines do not add up to the total",
-          detail: `Invoice ${invoice.id} lines sum to ${lineSum} but the total is ${invoice.totalMinor}.`,
+          detail: `Invoice ${invoice.id} lines sum to ${money(lineSum)} but the total is ${money(invoice.totalMinor)}.`,
           direction: "books_unbalanced",
           impactMinor: Math.abs(lineSum - invoice.totalMinor),
         }, currency, atEventIndex));
@@ -118,7 +120,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
       out.push(violation({
         invariant: "refund_cap",
         title: "Refunds exceed the amount paid",
-        detail: `Invoice ${invoice.id} was paid ${invoice.amountPaidMinor} and refunded ${invoice.amountRefundedMinor}.`,
+        detail: `Invoice ${invoice.id} was paid ${money(invoice.amountPaidMinor)} and refunded ${money(invoice.amountRefundedMinor)}.`,
         direction: "revenue_undercollected",
         impactMinor: invoice.amountRefundedMinor - invoice.amountPaidMinor,
       }, currency, atEventIndex));
@@ -127,7 +129,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
       out.push(violation({
         invariant: "payment_cap",
         title: "Payments exceed the invoice total",
-        detail: `Invoice ${invoice.id} total ${invoice.totalMinor} but paid ${invoice.amountPaidMinor}. A repeated payment was applied.`,
+        detail: `Invoice ${invoice.id} total ${money(invoice.totalMinor)} but paid ${money(invoice.amountPaidMinor)}. A repeated payment was applied.`,
         direction: "customer_overcharged",
         impactMinor: invoice.amountPaidMinor - invoice.totalMinor,
       }, currency, atEventIndex));
@@ -164,7 +166,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
       out.push(violation({
         invariant: "proration_charge_bound",
         title: "Plan-change charge exceeds the new plan price",
-        detail: `Changing to ${change.toPlanId} charged ${change.chargeMinor}, above the plan price ${change.toPriceMinor}.`,
+        detail: `Changing to ${change.toPlanId} charged ${money(change.chargeMinor)}, above the plan price ${money(change.toPriceMinor)}.`,
         direction: "customer_overcharged",
         impactMinor: change.chargeMinor - change.toPriceMinor,
       }, currency, atEventIndex));
@@ -173,7 +175,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
       out.push(violation({
         invariant: "proration_credit_bound",
         title: "Unused-time credit exceeds the old plan price",
-        detail: `Credit ${change.creditMinor} is larger than the previous plan price ${change.fromPriceMinor}.`,
+        detail: `Credit ${money(change.creditMinor)} is larger than the previous plan price ${money(change.fromPriceMinor)}.`,
         direction: "revenue_undercollected",
         impactMinor: change.creditMinor - change.fromPriceMinor,
       }, currency, atEventIndex));
@@ -185,7 +187,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
       out.push(violation({
         invariant: "proration_matches_policy",
         title: "Mid-cycle plan change does not match daily proration",
-        detail: `Expected a net of ${expectedNet} for ${change.unusedDays}/${change.periodDays} unused days, but the ledger charged a net of ${actualNet}.`,
+        detail: `Expected a net of ${money(expectedNet)} for ${change.unusedDays}/${change.periodDays} unused days, but the ledger charged a net of ${money(actualNet)}.`,
         direction: delta > 0 ? "customer_overcharged" : "revenue_undercollected",
         impactMinor: Math.abs(delta),
       }, currency, atEventIndex));
@@ -194,15 +196,88 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
 
   for (const invoice of snap.invoices) {
     if (invoice.kind !== "usage") continue;
-    const expected = usageCharge(invoice.usageUnits, catalog.usageTiers, catalog.intended.tierBound);
+    const expectedUnits = billableUnits(invoice.usageUnits, catalog.includedUnits ?? 0, catalog.intended.meterIncluded ?? "subtract");
+    const expected = usageCharge(expectedUnits, catalog.usageTiers, catalog.intended.tierBound);
     if (invoice.subtotalMinor !== expected) {
       const delta = invoice.subtotalMinor - expected;
       out.push(violation({
         invariant: "usage_tier_price",
         title: "Usage charge does not match the published tiers",
-        detail: `Invoice ${invoice.id} billed ${invoice.subtotalMinor} for ${invoice.usageUnits} units; the tiers price that usage at ${expected}.`,
+        detail: `Invoice ${invoice.id} billed ${money(invoice.subtotalMinor)} for ${invoice.usageUnits} units; the tiers price the billable usage at ${money(expected)}.`,
         direction: delta > 0 ? "customer_overcharged" : "revenue_undercollected",
         impactMinor: Math.abs(delta),
+      }, currency, atEventIndex));
+    }
+  }
+
+  if ((catalog.taxRateBps ?? 0) > 0) {
+    for (const invoice of snap.invoices) {
+      if (invoice.kind === "credit_pack" || invoice.totalMinor <= 0) continue;
+      const exempt = Boolean(snap.customer?.taxExempt) && catalog.intended.taxExemptHonored !== false;
+      const net = Math.max(0, invoice.subtotalMinor - invoice.discountMinor);
+      const basis = catalog.intended.taxBasis === "gross" ? Math.max(0, invoice.subtotalMinor) : net;
+      const expectedTax = exempt ? 0 : taxRound(basis, catalog.taxRateBps, 10000);
+      if (invoice.taxMinor !== expectedTax) {
+        const delta = invoice.taxMinor - expectedTax;
+        out.push(violation({
+          invariant: "tax_matches_policy",
+          title: "Tax does not match the intended tax basis",
+          detail: `Invoice ${invoice.id} posted tax ${money(invoice.taxMinor)}; the intended tax on this invoice is ${money(expectedTax)}.`,
+          direction: delta > 0 ? "customer_overcharged" : "revenue_undercollected",
+          impactMinor: Math.abs(delta),
+        }, currency, atEventIndex));
+      }
+    }
+  }
+
+  if (snap.customer) {
+    const purchased = snap.prepaidPurchasedMinor ?? 0;
+    const burned = snap.prepaidBurnedMinor ?? 0;
+    const remaining = snap.customer.prepaidMinor ?? 0;
+    if (purchased - burned !== remaining) {
+      out.push(violation({
+        invariant: "prepaid_conserved",
+        title: "Prepaid credits do not conserve",
+        detail: `Purchased ${money(purchased)}, burned ${money(burned)}, remaining ${money(remaining)}.`,
+        direction: "books_unbalanced",
+        impactMinor: Math.abs(purchased - burned - remaining),
+      }, currency, atEventIndex));
+    }
+    if (remaining < 0) {
+      out.push(violation({
+        invariant: "prepaid_non_negative",
+        title: "Prepaid credit balance is negative",
+        detail: `Prepaid balance is ${money(remaining)}.`,
+        direction: "customer_overcharged",
+        impactMinor: -remaining,
+      }, currency, atEventIndex));
+    }
+    if (catalog.intended.creditBurn === "before_cash") {
+      for (const invoice of snap.invoices) {
+        if (invoice.kind !== "usage" || invoice.totalMinor <= 0) continue;
+        const cashDue = Math.max(0, invoice.totalMinor - invoice.amountPaidMinor);
+        if (cashDue > 0 && remaining > 0 && invoice.prepaidAppliedMinor === 0) {
+          out.push(violation({
+            invariant: "prepaid_burned_before_cash",
+            title: "Usage was left due while prepaid credits remained",
+            detail: `Invoice ${invoice.id} still owes ${money(cashDue)} and prepaid credits of ${money(remaining)} were not applied.`,
+            direction: "customer_overcharged",
+            impactMinor: Math.min(cashDue, remaining),
+          }, currency, atEventIndex));
+        }
+      }
+    }
+  }
+
+  if (snap.subscription?.status === "suspended") {
+    const later = snap.invoices.filter((inv) => inv.kind === "renewal" && inv.createdAt > (snap.subscription?.graceUntil ?? 0) && inv.createdAt === snap.now);
+    if (later.length > 0 && catalog.intended.billAfterCancel === false) {
+      out.push(violation({
+        invariant: "dunning_suspends_billing",
+        title: "A suspended subscription was billed again",
+        detail: `Suspension did not stop ${later.length} renewal invoice(s).`,
+        direction: "customer_overcharged",
+        impactMinor: later.reduce((sum, inv) => sum + inv.totalMinor, 0),
       }, currency, atEventIndex));
     }
   }
@@ -211,7 +286,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
     out.push(violation({
       invariant: "noop_split_stable",
       title: "Reaffirming the same plan changed the amount billed",
-      detail: `A no-op plan reaffirmation billed an extra ${snap.reaffirmChargesMinor}. Splitting a period without a price change should not move money.`,
+      detail: `A no-op plan reaffirmation billed an extra ${money(snap.reaffirmChargesMinor)}. Splitting a period without a price change should not move money.`,
       direction: "customer_overcharged",
       impactMinor: snap.reaffirmChargesMinor,
     }, currency, atEventIndex));
@@ -268,7 +343,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
             out.push(violation({
               invariant: "fx_rounding_drift",
               title: "Currency conversion drifted by more than one minor unit",
-              detail: `Invoice ${invoice.id} totals ${invoice.totalMinor} in ${snap.customer.currency}; converting the settlement total gives ${convertedTotal}.`,
+              detail: `Invoice ${invoice.id} totals ${money(invoice.totalMinor)} in ${snap.customer.currency}; converting the settlement total gives ${money(convertedTotal)}.`,
               direction: invoice.totalMinor > convertedTotal ? "customer_overcharged" : "revenue_undercollected",
               impactMinor: impact,
             }, currency, atEventIndex));
@@ -296,7 +371,7 @@ export function checkInvariants(catalog: BillingCatalog, snap: Snapshot, atEvent
     out.push(violation({
       invariant: "receivable_matches_open_invoices",
       title: "Receivable does not match unpaid invoices",
-      detail: `Receivable is ${receivable}, but open invoices still due sum to ${openDue}.`,
+      detail: `Receivable is ${money(receivable)}, but open invoices still due sum to ${money(openDue)}.`,
       direction: "books_unbalanced",
       impactMinor: Math.abs(receivable - openDue),
     }, currency, atEventIndex));

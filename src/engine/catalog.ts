@@ -23,10 +23,15 @@ const TIERS: UsageTier[] = [
 ];
 
 function catalog(
-  partial: Omit<BillingCatalog, "plans" | "coupons" | "usageTiers" | "settlementCurrency" | "fxToCustomer" | "intended"> & {
+  partial: Omit<BillingCatalog, "plans" | "coupons" | "usageTiers" | "settlementCurrency" | "fxToCustomer" | "intended" | "taxRateBps" | "includedUnits" | "creditPackMinor" | "creditGrantMinor" | "dunningGraceDays"> & {
     rules: BillingRules;
     fxToCustomer?: string;
     settlementCurrency?: BillingCatalog["settlementCurrency"];
+    taxRateBps?: number;
+    includedUnits?: number;
+    creditPackMinor?: number;
+    creditGrantMinor?: number;
+    dunningGraceDays?: number;
   },
 ): BillingCatalog {
   return {
@@ -35,6 +40,11 @@ function catalog(
     usageTiers: TIERS,
     settlementCurrency: partial.settlementCurrency ?? "USD",
     fxToCustomer: partial.fxToCustomer ?? "1",
+    taxRateBps: partial.taxRateBps ?? 833,
+    includedUnits: partial.includedUnits ?? 100,
+    creditPackMinor: partial.creditPackMinor ?? 1500,
+    creditGrantMinor: partial.creditGrantMinor ?? 1500,
+    dunningGraceDays: partial.dunningGraceDays ?? 3,
     intended: correctRules(),
     ...partial,
   };
@@ -45,7 +55,7 @@ export const SAMPLE_SYSTEMS: BillingCatalog[] = [
     id: "clearwater",
     name: "Clearwater",
     sample: true,
-    summary: "Sample reference ledger. Daily proration, sequential coupons, strict payment idempotency, restored month-end anchors.",
+    summary: "Sample reference ledger. Daily proration, sequential coupons, tax on the discounted net, included usage, prepaid credits, dunning grace, and serialized concurrent payments.",
     rules: correctRules(),
   }),
   catalog({
@@ -53,6 +63,10 @@ export const SAMPLE_SYSTEMS: BillingCatalog[] = [
     name: "Northstar",
     sample: true,
     summary: "Sample SaaS ledger. Mid-cycle upgrades charge the full new plan, and a January 31 anchor sticks to the 28th after February.",
+    taxRateBps: 0,
+    includedUnits: 0,
+    creditPackMinor: 0,
+    creditGrantMinor: 0,
     rules: {
       ...correctRules(),
       proration: "charge_full",
@@ -64,6 +78,10 @@ export const SAMPLE_SYSTEMS: BillingCatalog[] = [
     name: "Stackcart",
     sample: true,
     summary: "Sample coupon ledger. Percent coupons are each taken off the original subtotal, and partial refunds are not recorded against the invoice.",
+    taxRateBps: 0,
+    includedUnits: 0,
+    creditPackMinor: 0,
+    creditGrantMinor: 0,
     rules: {
       ...correctRules(),
       couponStacking: "independent",
@@ -76,6 +94,10 @@ export const SAMPLE_SYSTEMS: BillingCatalog[] = [
     name: "Meterline",
     sample: true,
     summary: "Sample usage ledger. A unit that lands on a tier ceiling is priced at the next tier, and usage is not cleared when the period renews.",
+    taxRateBps: 0,
+    includedUnits: 0,
+    creditPackMinor: 0,
+    creditGrantMinor: 0,
     rules: {
       ...correctRules(),
       tierBound: "exclusive_max",
@@ -87,6 +109,10 @@ export const SAMPLE_SYSTEMS: BillingCatalog[] = [
     name: "Hookledger",
     sample: true,
     summary: "Sample payment ledger. A repeated webhook is applied again, and the same idempotency key with a different amount is accepted.",
+    taxRateBps: 0,
+    includedUnits: 0,
+    creditPackMinor: 0,
+    creditGrantMinor: 0,
     rules: {
       ...correctRules(),
       idempotency: "off",
@@ -98,12 +124,49 @@ export const SAMPLE_SYSTEMS: BillingCatalog[] = [
     sample: true,
     summary: "Sample multi-currency ledger. Each line is converted and rounded on its own, a February 29 annual plan renews twice, and reaffirming a plan rebills rounded daily slices.",
     fxToCustomer: "0.92",
+    taxRateBps: 0,
+    includedUnits: 0,
+    creditPackMinor: 0,
+    creditGrantMinor: 0,
     rules: {
       ...correctRules(),
       fxRounding: "convert_each_line",
       leapDay: "double_bill",
       reaffirmRebills: true,
       periodClock: "utc",
+    },
+  }),
+  catalog({
+    id: "taxharbor",
+    name: "Taxharbor",
+    sample: true,
+    summary: "Sample tax ledger. Tax is computed on the pre-discount price, and a tax-exempt customer is still charged tax.",
+    rules: {
+      ...correctRules(),
+      taxBasis: "gross",
+      taxExemptHonored: false,
+    },
+  }),
+  catalog({
+    id: "creditwell",
+    name: "Creditwell",
+    sample: true,
+    summary: "Sample credit and meter ledger. Included units are billed again, and prepaid credits stay on the balance while the usage invoice is collected in cash.",
+    rules: {
+      ...correctRules(),
+      meterIncluded: "bill_all",
+      creditBurn: "cash_and_keep",
+    },
+  }),
+  catalog({
+    id: "dunnhold",
+    name: "Dunnhold",
+    sample: true,
+    summary: "Sample dunning ledger. A retry charges an invoice that is already paid, and two payments that arrive together both collect the original amount due.",
+    rules: {
+      ...correctRules(),
+      dunningRetry: "charge_again",
+      concurrentPay: "race_full",
     },
   }),
 ];

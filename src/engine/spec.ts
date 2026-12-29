@@ -16,6 +16,12 @@ const RULE_KEYS: Array<keyof BillingRules> = [
   "reaffirmRebills",
   "prorationCreditBasis",
   "billAfterCancel",
+  "taxBasis",
+  "taxExemptHonored",
+  "meterIncluded",
+  "creditBurn",
+  "dunningRetry",
+  "concurrentPay",
 ];
 
 export class SpecError extends Error {}
@@ -79,6 +85,26 @@ function parseRules(value: unknown, fallback: BillingRules): BillingRules {
       case "periodClock":
         if (v !== "customer" && v !== "utc") throw new SpecError("rules.periodClock is invalid");
         rules.periodClock = v;
+        break;
+      case "taxBasis":
+        if (v !== "net" && v !== "gross") throw new SpecError("rules.taxBasis is invalid");
+        rules.taxBasis = v;
+        break;
+      case "meterIncluded":
+        if (v !== "subtract" && v !== "bill_all") throw new SpecError("rules.meterIncluded is invalid");
+        rules.meterIncluded = v;
+        break;
+      case "creditBurn":
+        if (v !== "before_cash" && v !== "cash_and_keep") throw new SpecError("rules.creditBurn is invalid");
+        rules.creditBurn = v;
+        break;
+      case "dunningRetry":
+        if (v !== "settle_once" && v !== "charge_again") throw new SpecError("rules.dunningRetry is invalid");
+        rules.dunningRetry = v;
+        break;
+      case "concurrentPay":
+        if (v !== "serialize" && v !== "race_full") throw new SpecError("rules.concurrentPay is invalid");
+        rules.concurrentPay = v;
         break;
       case "prorationCreditBasis":
         if (v !== "amount_paid" && v !== "list_price") throw new SpecError("rules.prorationCreditBasis is invalid");
@@ -158,6 +184,11 @@ export function parseCatalogSpec(input: unknown): BillingCatalog {
     plans,
     coupons,
     usageTiers,
+    taxRateBps: rec.taxRateBps == null ? 0 : asInt(rec.taxRateBps, "taxRateBps", 0, 5000),
+    includedUnits: rec.includedUnits == null ? 0 : asInt(rec.includedUnits, "includedUnits", 0, 1_000_000),
+    creditPackMinor: rec.creditPackMinor == null ? 0 : asInt(rec.creditPackMinor, "creditPackMinor", 0, 10_000_000),
+    creditGrantMinor: rec.creditGrantMinor == null ? 0 : asInt(rec.creditGrantMinor, "creditGrantMinor", 0, 10_000_000),
+    dunningGraceDays: rec.dunningGraceDays == null ? 3 : asInt(rec.dunningGraceDays, "dunningGraceDays", 1, 30),
     rules,
     intended,
   };

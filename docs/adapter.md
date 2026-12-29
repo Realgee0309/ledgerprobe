@@ -17,7 +17,7 @@ interface BillingSystem {
 
 - `catalog` names the plans and the rules the checker should treat as intended.
 - `reset()` returns the system to an empty ledger.
-- `apply(event)` applies one customer event. Event types are `signup`, `subscribe`, `change_plan`, `apply_coupon`, `record_usage`, `advance`, `pay`, `webhook_payment`, `refund`, `issue_credit`, `cancel`, and `reaffirm`. Money fields are integer minor units. `at` is a Unix timestamp in milliseconds.
+- `apply(event)` applies one customer event. Event types are `signup`, `subscribe`, `change_plan`, `apply_coupon`, `record_usage`, `advance`, `pay`, `webhook_payment`, `refund`, `issue_credit`, `cancel`, `reaffirm`, `buy_credits`, `fail_payment`, `retry_payment`, and `concurrent`. A concurrent event carries nested `events`. Money fields are integer minor units. `at` is a Unix timestamp in milliseconds. Signup may set `taxExempt` and `taxRegion`.
 - `snapshot()` returns the ledger the invariants read: customer, subscription, invoices, payments, journal, balances, and cash totals.
 
 A worked adapter around the MIT library `subscription-engine` is `examples/subscription-engine-adapter.mjs`. It sets `billingAnchor`, stores the period `decide` returns, and books the invoice the library emits.
@@ -44,6 +44,32 @@ npx tsx src/cli/index.ts run --http http://127.0.0.1:8791 --budget 24
 | GET | `/snapshot` | | snapshot JSON |
 
 The example server binds `127.0.0.1` and serves the subscription-engine adapter. The CLI calls only the origin you pass to `--http`. It does not follow a URL found inside a specification.
+
+## JSON Lines protocol
+
+Any language can host the same four calls. The process reads one JSON object per line and writes one JSON object per line:
+
+```json
+{"id":1,"op":"catalog"}
+{"id":2,"op":"reset"}
+{"id":3,"op":"apply","event":{"type":"signup","at":1705320000000}}
+{"id":4,"op":"snapshot"}
+```
+
+Each response is `{"id":1,"ok":true,"result":...}` or `{"id":1,"ok":false,"error":"..."}`.
+
+```bash
+npx tsx src/cli/index.ts run --stdio "node examples/stdio-ledger.mjs" --budget 12
+npx tsx src/cli/index.ts run --stdio "python3 examples/stdio-ledger.py" --budget 8
+```
+
+## Test-mode stacks
+
+`examples/fossbilling-adapter.mjs` talks to a local FOSSBilling install. Set `FOSSBILLING_URL` and `FOSSBILLING_API_KEY`.
+
+`examples/stripe-test-adapter.mjs` talks to Stripe only when `STRIPE_SECRET_KEY` starts with `sk_test_`. Live keys are refused. It creates a test customer and a draft invoice, then maps the invoice total into a snapshot. Payment confirmation stays local; the adapter does not confirm a PaymentIntent. Core search does not need a Stripe key.
+
+Both adapters run only in the CLI.
 
 ## Custom invariants
 

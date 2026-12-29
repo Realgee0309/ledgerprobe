@@ -34,6 +34,11 @@ export type IdempotencyMode = "strict" | "off" | "key_ignores_payload";
 export type TierBound = "inclusive" | "exclusive_max";
 export type PeriodClock = "customer" | "utc";
 export type DiscountCreditBasis = "amount_paid" | "list_price";
+export type TaxBasis = "net" | "gross";
+export type MeterIncluded = "subtract" | "bill_all";
+export type CreditBurn = "before_cash" | "cash_and_keep";
+export type DunningRetry = "settle_once" | "charge_again";
+export type ConcurrentPay = "serialize" | "race_full";
 
 export interface BillingRules {
   proration: ProrationMode;
@@ -50,6 +55,12 @@ export interface BillingRules {
   reaffirmRebills: boolean;
   prorationCreditBasis: DiscountCreditBasis;
   billAfterCancel: boolean;
+  taxBasis: TaxBasis;
+  taxExemptHonored: boolean;
+  meterIncluded: MeterIncluded;
+  creditBurn: CreditBurn;
+  dunningRetry: DunningRetry;
+  concurrentPay: ConcurrentPay;
 }
 
 export interface BillingCatalog {
@@ -63,6 +74,15 @@ export interface BillingCatalog {
   plans: Plan[];
   coupons: Coupon[];
   usageTiers: UsageTier[];
+  /** Tax rate in basis points. 833 = 8.33%. Zero disables tax. */
+  taxRateBps: number;
+  /** Usage units included in the plan price before overage is billed. */
+  includedUnits: number;
+  /** Cash price of one prepaid credit pack. */
+  creditPackMinor: number;
+  /** Prepaid balance granted by one credit pack. */
+  creditGrantMinor: number;
+  dunningGraceDays: number;
   rules: BillingRules;
   intended: BillingRules;
 }
@@ -79,7 +99,11 @@ export type EventType =
   | "refund"
   | "issue_credit"
   | "cancel"
-  | "reaffirm";
+  | "reaffirm"
+  | "buy_credits"
+  | "fail_payment"
+  | "retry_payment"
+  | "concurrent";
 
 export interface BillingEvent {
   type: EventType;
@@ -95,6 +119,10 @@ export interface BillingEvent {
   idempotencyKey?: string;
   /** Delivery can lag the economic time; used for out-of-order webhooks. */
   occurredAt?: number;
+  taxExempt?: boolean;
+  taxRegion?: string;
+  /** Nested events that share one timestamp. The reference ledger serializes them. */
+  events?: BillingEvent[];
 }
 
 export interface JournalLine {
@@ -110,12 +138,12 @@ export interface JournalLine {
 export interface InvoiceLine {
   description: string;
   amountMinor: number;
-  kind: "plan" | "proration_credit" | "proration_charge" | "usage" | "discount" | "fx";
+  kind: "plan" | "proration_credit" | "proration_charge" | "usage" | "discount" | "fx" | "tax" | "prepaid";
 }
 
 export interface Invoice {
   id: string;
-  kind: "subscription" | "proration" | "usage" | "renewal" | "reaffirm";
+  kind: "subscription" | "proration" | "usage" | "renewal" | "reaffirm" | "credit_pack";
   status: "open" | "paid" | "void";
   currency: Currency;
   periodStart: number;
@@ -123,11 +151,16 @@ export interface Invoice {
   lines: InvoiceLine[];
   subtotalMinor: number;
   discountMinor: number;
+  taxMinor: number;
+  taxRateBps: number;
   totalMinor: number;
   amountPaidMinor: number;
   amountRefundedMinor: number;
+  prepaidAppliedMinor: number;
   coupons: string[];
   usageUnits: number;
+  billableUnits: number;
+  pastDue: boolean;
   createdAt: number;
 }
 
@@ -142,7 +175,9 @@ export interface Payment {
 
 export interface SubscriptionState {
   planId: string;
-  status: "active" | "canceled";
+  status: "active" | "canceled" | "past_due" | "suspended";
+  graceUntil: number;
+  dunningAttempts: number;
   periodStart: number;
   periodEnd: number;
   anchorDay: number;
@@ -173,6 +208,9 @@ export interface CustomerState {
   timezone: string;
   currency: Currency;
   creditMinor: number;
+  prepaidMinor: number;
+  taxExempt: boolean;
+  taxRegion: string;
 }
 
 export interface Snapshot {
@@ -190,6 +228,9 @@ export interface Snapshot {
   lastPlanChange: PlanChangeRecord | null;
   reaffirmChargesMinor: number;
   renewalCountThisBoundary: number;
+  prepaidPurchasedMinor: number;
+  prepaidBurnedMinor: number;
+  taxPostedMinor: number;
   notes: string[];
 }
 
@@ -290,6 +331,12 @@ export const CONSTRAINTS = [
   "noop_split",
   "full_discount_upgrade",
   "out_of_order_payment",
+  "tax_discount",
+  "tax_exempt",
+  "included_usage",
+  "credit_burn",
+  "dunning_retry",
+  "concurrent_pay",
 ] as const;
 
 export type ConstraintId = (typeof CONSTRAINTS)[number];
